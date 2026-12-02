@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "invariantforge"
+version = "0.1.0"
+description = "Stateful API correctness testing engine (Milestone 1 prototype)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "hypothesis>=6.100",
+    "pytest>=8.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
