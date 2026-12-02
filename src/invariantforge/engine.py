@@ -14,8 +14,9 @@ Provides:
 from __future__ import annotations
 
 import json
+from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from hypothesis import HealthCheck, settings as hypothesis_settings
@@ -47,6 +48,7 @@ from invariantforge.operations import (
     ConfirmOrder,
     IdempotentPaymentProcessor,
     Operation,
+    OperationOutcome,
     OperationResult,
     PaymentProcessor,
     ReleaseInventory,
@@ -137,12 +139,97 @@ class ExecutionReport:
 
 
 @dataclass(frozen=True)
+class ExplorationMetrics:
+    """Passive operation-level metrics aggregated across a Hypothesis stateful run.
+
+    Metrics aggregate **all** state-machine instances whose ``teardown()`` was
+    observed during the Hypothesis run, including both exploration examples and
+    shrinking attempts (as well as final counterexample replays on failure).
+    ``runs`` counts observed state-machine instances and does **not** represent
+    unique test cases or successful examples.
+    """
+
+    runs: int = 0
+    total_steps: int = 0
+    executed_steps: int = 0
+    precondition_failed_steps: int = 0
+    other_rejected_steps: int = 0
+    operation_counts: dict[str, int] = field(default_factory=dict)
+    outcome_counts: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def execution_rate(self) -> float:
+        """Fraction of attempted steps that executed, or ``0.0`` if none ran."""
+        if self.total_steps == 0:
+            return 0.0
+        return self.executed_steps / self.total_steps
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable dictionary representation of the metrics."""
+        return {
+            "runs": self.runs,
+            "total_steps": self.total_steps,
+            "executed_steps": self.executed_steps,
+            "precondition_failed_steps": self.precondition_failed_steps,
+            "other_rejected_steps": self.other_rejected_steps,
+            "execution_rate": self.execution_rate,
+            "operation_counts": dict(sorted(self.operation_counts.items())),
+            "outcome_counts": dict(sorted(self.outcome_counts.items())),
+        }
+
+
+class _MetricsAccumulator:
+    """Mutable internal accumulator used during a single ``run_stateful_test`` call."""
+
+    def __init__(self) -> None:
+        self._runs: int = 0
+        self._total_steps: int = 0
+        self._executed_steps: int = 0
+        self._precondition_failed_steps: int = 0
+        self._other_rejected_steps: int = 0
+        self._operation_counts: Counter[str] = Counter()
+        self._outcome_counts: Counter[str] = Counter()
+
+    def record_history(self, history: Sequence[OperationHistoryEntry]) -> None:
+        """Record all entries from one completed state-machine instance."""
+        self._runs += 1
+        for entry in history:
+            self._total_steps += 1
+            self._operation_counts[type(entry.operation).__name__] += 1
+            self._outcome_counts[entry.result.outcome.value] += 1
+
+            if entry.result.executed:
+                self._executed_steps += 1
+            if entry.result.outcome == OperationOutcome.PRECONDITION_FAILED:
+                self._precondition_failed_steps += 1
+            elif not entry.result.executed:
+                self._other_rejected_steps += 1
+
+    def build(self) -> ExplorationMetrics:
+        """Return an immutable ``ExplorationMetrics`` snapshot."""
+        return ExplorationMetrics(
+            runs=self._runs,
+            total_steps=self._total_steps,
+            executed_steps=self._executed_steps,
+            precondition_failed_steps=self._precondition_failed_steps,
+            other_rejected_steps=self._other_rejected_steps,
+            operation_counts=dict(sorted(self._operation_counts.items())),
+            outcome_counts=dict(sorted(self._outcome_counts.items())),
+        )
+
+
+@dataclass(frozen=True)
 class StatefulTestResult:
-    """Outcome of a Hypothesis stateful exploration run."""
+    """Outcome of a Hypothesis stateful exploration run.
+
+    When present, ``metrics`` aggregates all state-machine instances observed
+    during the Hypothesis run (including exploration and shrinking attempts).
+    """
 
     scenario_name: str
     passed: bool
     failure_report: FailureReport | None = None
+    metrics: ExplorationMetrics | None = None
 
 
 class InvariantViolationError(AssertionError):
@@ -571,8 +658,22 @@ def run_stateful_test(
         deadline=None,
         suppress_health_check=[HealthCheck.too_slow],
     )
+    accumulator = _MetricsAccumulator()
+
+    class MetricsCollectingStateMachine(state_machine_cls):  # type: ignore[valid-type, misc]
+        def teardown(self) -> None:
+            try:
+                accumulator.record_history(self.engine.history)
+            finally:
+                super().teardown()
+
+    MetricsCollectingStateMachine.__name__ = state_machine_cls.__name__
+
     try:
-        run_state_machine_as_test(state_machine_cls, settings=test_settings)
+        run_state_machine_as_test(
+            MetricsCollectingStateMachine,
+            settings=test_settings,
+        )
     except BaseException as exc:
         violation_error = _extract_invariant_error(exc)
         if violation_error is None:
@@ -583,10 +684,12 @@ def run_stateful_test(
             scenario_name=state_machine_cls.scenario_name,
             passed=False,
             failure_report=violation_error.report,
+            metrics=accumulator.build(),
         )
 
     return StatefulTestResult(
         scenario_name=state_machine_cls.scenario_name,
         passed=True,
         failure_report=None,
+        metrics=accumulator.build(),
     )

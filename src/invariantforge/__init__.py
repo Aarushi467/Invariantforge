@@ -3,6 +3,7 @@
 from invariantforge.engine import (
     EcommerceStateMachine,
     ExecutionReport,
+    ExplorationMetrics,
     FailureReport,
     InvariantEngine,
     InvariantViolationError,
@@ -67,6 +68,7 @@ __all__ = [
     "DEFAULT_INVARIANTS",
     "EcommerceStateMachine",
     "ExecutionReport",
+    "ExplorationMetrics",
     "FailureReport",
     "IdempotentPaymentProcessor",
     "InvariantCheck",
