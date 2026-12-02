@@ -21,10 +21,8 @@ from typing import Any
 from hypothesis import HealthCheck, settings as hypothesis_settings
 from hypothesis import strategies as st
 from hypothesis.stateful import (
-    Bundle,
     RuleBasedStateMachine,
     invariant,
-    multiple,
     precondition,
     rule,
     run_state_machine_as_test,
@@ -36,7 +34,13 @@ from invariantforge.invariants import (
     InvariantViolation,
     check_all_invariants,
 )
-from invariantforge.models import OrderPaymentState, OrderStatus, SystemState
+from invariantforge.models import (
+    Order,
+    OrderPaymentState,
+    OrderStatus,
+    ReservationStatus,
+    SystemState,
+)
 from invariantforge.operations import (
     CancelOrder,
     ChargePayment,
@@ -258,8 +262,6 @@ class EcommerceStateMachine(RuleBasedStateMachine):
     allow_failures: bool = True
     max_orders: int = 8
 
-    orders = Bundle("orders")
-
     def __init__(self) -> None:
         super().__init__()
         self._order_counter = 0
@@ -274,25 +276,123 @@ class EcommerceStateMachine(RuleBasedStateMachine):
             scenario_name=self.scenario_name,
         )
 
-    @precondition(lambda self: self._order_counter < self.max_orders)
+    def _has_active_reservation(self, order: Order) -> bool:
+        if order.reservation_id is None:
+            return False
+        reservation = self.engine.state.reservations.get(order.reservation_id)
+        return (
+            reservation is not None
+            and reservation.status == ReservationStatus.ACTIVE
+        )
+
+    def _active_order_count(self) -> int:
+        return sum(
+            1
+            for order in self.engine.state.orders.values()
+            if order.status != OrderStatus.CANCELLED
+        )
+
+    def _eligible_skus_for_reserve(self) -> list[str]:
+        return [
+            sku
+            for sku in self._skus
+            if self.engine.state.inventory.get(sku, 0) > 0
+        ]
+
+    def _eligible_orders_for_release(self) -> list[str]:
+        return sorted(
+            order_id
+            for order_id, order in self.engine.state.orders.items()
+            if order.status != OrderStatus.CONFIRMED
+            and not order.confirmed
+            and self._has_active_reservation(order)
+        )
+
+    def _eligible_orders_for_charge(self) -> list[str]:
+        return sorted(
+            order_id
+            for order_id, order in self.engine.state.orders.items()
+            if order.status == OrderStatus.PENDING
+            and order.payment_state == OrderPaymentState.UNPAID
+            and self._has_active_reservation(order)
+        )
+
+    def _eligible_orders_for_retry(self) -> list[str]:
+        return sorted(
+            order_id
+            for order_id, order in self.engine.state.orders.items()
+            if order.status == OrderStatus.PENDING
+            and self._has_active_reservation(order)
+            and (
+                (
+                    order.payment_state == OrderPaymentState.TIMEOUT_AMBIGUOUS
+                    and bool(order.pending_idempotency_key)
+                )
+                or order.payment_state == OrderPaymentState.FAILED
+            )
+        )
+
+    def _eligible_orders_for_confirm(self) -> list[str]:
+        return sorted(
+            order_id
+            for order_id, order in self.engine.state.orders.items()
+            if order.status == OrderStatus.PENDING
+            and order.payment_state == OrderPaymentState.PAID
+            and order.payment_id is not None
+            and self._has_active_reservation(order)
+        )
+
+    def _eligible_orders_for_cancel(self) -> list[str]:
+        return sorted(
+            order_id
+            for order_id, order in self.engine.state.orders.items()
+            if order.status != OrderStatus.CANCELLED
+        )
+
+    @staticmethod
+    def _choose_reserve_quantity(available: int, quantity_choice: int) -> int:
+        """Map an integer draw onto valid boundary and interior quantities.
+
+        - ``0`` -> minimum quantity (``1``)
+        - ``1`` -> exact stock depletion (``available``)
+        - ``>= 2`` -> interior/valid quantity in ``1..available``
+        """
+        if available <= 0:
+            return 1
+        if quantity_choice == 0:
+            return 1
+        if quantity_choice == 1:
+            return available
+        return 1 + ((quantity_choice - 2) % available)
+
+    @precondition(
+        lambda self: self._active_order_count() < self.max_orders
+        and bool(self._eligible_skus_for_reserve())
+    )
     @rule(
-        target=orders,
         sku_idx=st.integers(min_value=0, max_value=15),
-        quantity=st.integers(min_value=1, max_value=3),
+        quantity_choice=st.integers(min_value=0, max_value=15),
         unit_price_cents=st.sampled_from([500, 1000, 2500]),
     )
     def reserve_inventory(
         self,
         sku_idx: int,
-        quantity: int,
+        quantity_choice: int,
         unit_price_cents: int,
-    ) -> Any:
-        sku = self._skus[sku_idx % len(self._skus)]
-        self._order_counter += 1
-        order_id = f"ORD-{self._order_counter}"
+    ) -> None:
+        eligible_skus = self._eligible_skus_for_reserve()
+        if eligible_skus:
+            sku = eligible_skus[sku_idx % len(eligible_skus)]
+            available = self.engine.state.inventory[sku]
+            quantity = self._choose_reserve_quantity(available, quantity_choice)
+        else:
+            sku = self._skus[sku_idx % len(self._skus)]
+            quantity = 1
+
+        candidate_order_id = f"ORD-{self._order_counter + 1}"
         entry = self.engine.execute(
             ReserveInventory(
-                order_id=order_id,
+                order_id=candidate_order_id,
                 sku=sku,
                 quantity=quantity,
                 unit_price_cents=unit_price_cents,
@@ -300,27 +400,32 @@ class EcommerceStateMachine(RuleBasedStateMachine):
             raise_on_violation=True,
         )
         if entry.result.executed:
-            return multiple(order_id)
-        return multiple()
+            self._order_counter += 1
 
-    @rule(order_id=orders)
-    def release_inventory(self, order_id: str) -> None:
+    @precondition(lambda self: bool(self._eligible_orders_for_release()))
+    @rule(order_idx=st.integers(min_value=0, max_value=15))
+    def release_inventory(self, order_idx: int) -> None:
+        eligible = self._eligible_orders_for_release()
+        order_id = eligible[order_idx % len(eligible)]
         self.engine.execute(
             ReleaseInventory(order_id=order_id),
             raise_on_violation=True,
         )
 
+    @precondition(lambda self: bool(self._eligible_orders_for_charge()))
     @rule(
-        order_id=orders,
+        order_idx=st.integers(min_value=0, max_value=15),
         simulate_timeout=st.booleans(),
         simulate_failure=st.booleans(),
     )
     def charge_payment(
         self,
-        order_id: str,
+        order_idx: int,
         simulate_timeout: bool,
         simulate_failure: bool,
     ) -> None:
+        eligible = self._eligible_orders_for_charge()
+        order_id = eligible[order_idx % len(eligible)]
         effective_timeout = simulate_timeout and self.allow_timeouts
         effective_failure = (
             simulate_failure and self.allow_failures and not effective_timeout
@@ -337,25 +442,20 @@ class EcommerceStateMachine(RuleBasedStateMachine):
             raise_on_violation=True,
         )
 
-    @precondition(
-        lambda self: any(
-            order.status == OrderStatus.PENDING
-            and order.payment_state
-            in {OrderPaymentState.TIMEOUT_AMBIGUOUS, OrderPaymentState.FAILED}
-            for order in self.engine.state.orders.values()
-        )
-    )
+    @precondition(lambda self: bool(self._eligible_orders_for_retry()))
     @rule(
-        order_id=orders,
+        order_idx=st.integers(min_value=0, max_value=15),
         simulate_timeout=st.booleans(),
         simulate_failure=st.booleans(),
     )
     def retry_payment(
         self,
-        order_id: str,
+        order_idx: int,
         simulate_timeout: bool,
         simulate_failure: bool,
     ) -> None:
+        eligible = self._eligible_orders_for_retry()
+        order_id = eligible[order_idx % len(eligible)]
         effective_timeout = simulate_timeout and self.allow_timeouts
         effective_failure = (
             simulate_failure and self.allow_failures and not effective_timeout
@@ -369,22 +469,21 @@ class EcommerceStateMachine(RuleBasedStateMachine):
             raise_on_violation=True,
         )
 
-    @precondition(
-        lambda self: any(
-            order.status == OrderStatus.PENDING
-            and order.payment_state == OrderPaymentState.PAID
-            for order in self.engine.state.orders.values()
-        )
-    )
-    @rule(order_id=orders)
-    def confirm_order(self, order_id: str) -> None:
+    @precondition(lambda self: bool(self._eligible_orders_for_confirm()))
+    @rule(order_idx=st.integers(min_value=0, max_value=15))
+    def confirm_order(self, order_idx: int) -> None:
+        eligible = self._eligible_orders_for_confirm()
+        order_id = eligible[order_idx % len(eligible)]
         self.engine.execute(
             ConfirmOrder(order_id=order_id),
             raise_on_violation=True,
         )
 
-    @rule(order_id=orders)
-    def cancel_order(self, order_id: str) -> None:
+    @precondition(lambda self: bool(self._eligible_orders_for_cancel()))
+    @rule(order_idx=st.integers(min_value=0, max_value=15))
+    def cancel_order(self, order_idx: int) -> None:
+        eligible = self._eligible_orders_for_cancel()
+        order_id = eligible[order_idx % len(eligible)]
         self.engine.execute(
             CancelOrder(order_id=order_id),
             raise_on_violation=True,
