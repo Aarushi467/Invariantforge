@@ -138,15 +138,24 @@ class ExecutionReport:
     failure: FailureReport | None = None
 
 
+_TRACKED_MILESTONES: tuple[str, ...] = (
+    "ambiguous_timeouts",
+    "confirmed_orders_cancelled",
+    "idempotent_replays",
+    "orders_confirmed",
+    "refunded_cancellations",
+)
+
+
 @dataclass(frozen=True)
 class ExplorationMetrics:
-    """Passive operation-level metrics aggregated across a Hypothesis stateful run.
+    """Passive operation and milestone metrics aggregated across a Hypothesis run.
 
-    Metrics aggregate **all** state-machine instances whose ``teardown()`` was
-    observed during the Hypothesis run, including both exploration examples and
-    shrinking attempts (as well as final counterexample replays on failure).
-    ``runs`` counts observed state-machine instances and does **not** represent
-    unique test cases or successful examples.
+    All activity and milestone counts aggregate across **every** state-machine
+    instance whose ``teardown()`` was observed during the Hypothesis run,
+    including exploration examples, shrinking attempts, and counterexample
+    replay instances. ``runs`` counts observed state-machine instances and does
+    **not** represent unique test cases or successful examples.
     """
 
     runs: int = 0
@@ -156,6 +165,7 @@ class ExplorationMetrics:
     other_rejected_steps: int = 0
     operation_counts: dict[str, int] = field(default_factory=dict)
     outcome_counts: dict[str, int] = field(default_factory=dict)
+    milestone_counts: dict[str, int] = field(default_factory=dict)
 
     @property
     def execution_rate(self) -> float:
@@ -175,7 +185,44 @@ class ExplorationMetrics:
             "execution_rate": self.execution_rate,
             "operation_counts": dict(sorted(self.operation_counts.items())),
             "outcome_counts": dict(sorted(self.outcome_counts.items())),
+            "milestone_counts": dict(sorted(self.milestone_counts.items())),
         }
+
+    def format_summary(self) -> str:
+        """Return a concise, deterministic human-readable metrics summary."""
+        lines = [
+            "Exploration Metrics Summary",
+            f"  Runs observed: {self.runs}",
+            (
+                f"  Steps: {self.total_steps} total "
+                f"({self.executed_steps} executed, "
+                f"{self.precondition_failed_steps} precondition failed, "
+                f"{self.other_rejected_steps} other rejected)"
+            ),
+            f"  Execution rate: {self.execution_rate:.1%}",
+            "  Operations:",
+        ]
+        if self.operation_counts:
+            for name, count in sorted(self.operation_counts.items()):
+                lines.append(f"    {name}: {count}")
+        else:
+            lines.append("    (none)")
+
+        lines.append("  Outcomes:")
+        if self.outcome_counts:
+            for name, count in sorted(self.outcome_counts.items()):
+                lines.append(f"    {name}: {count}")
+        else:
+            lines.append("    (none)")
+
+        lines.append("  Milestones:")
+        if self.milestone_counts:
+            for name, count in sorted(self.milestone_counts.items()):
+                lines.append(f"    {name}: {count}")
+        else:
+            lines.append("    (none)")
+
+        return "\n".join(lines)
 
 
 class _MetricsAccumulator:
@@ -189,10 +236,15 @@ class _MetricsAccumulator:
         self._other_rejected_steps: int = 0
         self._operation_counts: Counter[str] = Counter()
         self._outcome_counts: Counter[str] = Counter()
+        self._milestone_counts: dict[str, int] = {
+            name: 0 for name in _TRACKED_MILESTONES
+        }
 
     def record_history(self, history: Sequence[OperationHistoryEntry]) -> None:
         """Record all entries from one completed state-machine instance."""
         self._runs += 1
+        confirmed_order_ids: set[str] = set()
+
         for entry in history:
             self._total_steps += 1
             self._operation_counts[type(entry.operation).__name__] += 1
@@ -205,6 +257,24 @@ class _MetricsAccumulator:
             elif not entry.result.executed:
                 self._other_rejected_steps += 1
 
+            if not entry.result.executed:
+                continue
+
+            if isinstance(entry.operation, ConfirmOrder):
+                self._milestone_counts["orders_confirmed"] += 1
+                confirmed_order_ids.add(entry.operation.order_id)
+            elif isinstance(entry.operation, CancelOrder):
+                if entry.operation.order_id in confirmed_order_ids:
+                    self._milestone_counts["confirmed_orders_cancelled"] += 1
+                    confirmed_order_ids.discard(entry.operation.order_id)
+                if entry.result.details.get("refunded_payment_ids"):
+                    self._milestone_counts["refunded_cancellations"] += 1
+
+            if entry.result.outcome == OperationOutcome.AMBIGUOUS_TIMEOUT:
+                self._milestone_counts["ambiguous_timeouts"] += 1
+            elif entry.result.outcome == OperationOutcome.IDEMPOTENT_REPLAY:
+                self._milestone_counts["idempotent_replays"] += 1
+
     def build(self) -> ExplorationMetrics:
         """Return an immutable ``ExplorationMetrics`` snapshot."""
         return ExplorationMetrics(
@@ -215,6 +285,7 @@ class _MetricsAccumulator:
             other_rejected_steps=self._other_rejected_steps,
             operation_counts=dict(sorted(self._operation_counts.items())),
             outcome_counts=dict(sorted(self._outcome_counts.items())),
+            milestone_counts=dict(sorted(self._milestone_counts.items())),
         )
 
 
@@ -222,8 +293,9 @@ class _MetricsAccumulator:
 class StatefulTestResult:
     """Outcome of a Hypothesis stateful exploration run.
 
-    When present, ``metrics`` aggregates all state-machine instances observed
-    during the Hypothesis run (including exploration and shrinking attempts).
+    When present, ``metrics`` aggregates activity and milestone counts across
+    all state-machine instances observed during the Hypothesis run (including
+    exploration, shrinking, and counterexample replay instances).
     """
 
     scenario_name: str

@@ -16,11 +16,13 @@ from invariantforge.engine import (
 from invariantforge.operations import (
     CancelOrder,
     ChargePayment,
+    ConfirmOrder,
     IdempotentPaymentProcessor,
     OperationOutcome,
     OperationResult,
     ReleaseInventory,
     ReserveInventory,
+    RetryPayment,
 )
 from invariantforge.scenarios import (
     buggy_timeout_payment_scenario,
@@ -269,12 +271,21 @@ def test_metrics_to_dict_returns_ordinary_json_serializable_values() -> None:
         other_rejected_steps=0,
         operation_counts={"ReserveInventory": 2, "ChargePayment": 2},
         outcome_counts={"SUCCEEDED": 3, "PRECONDITION_FAILED": 1},
+        milestone_counts={
+            "orders_confirmed": 1,
+            "ambiguous_timeouts": 1,
+        },
     )
 
     as_dict = metrics.to_dict()
     assert type(as_dict) is dict
     assert type(as_dict["operation_counts"]) is dict
     assert type(as_dict["outcome_counts"]) is dict
+    assert type(as_dict["milestone_counts"]) is dict
+    assert list(as_dict["milestone_counts"].keys()) == [
+        "ambiguous_timeouts",
+        "orders_confirmed",
+    ]
     assert as_dict == {
         "runs": 2,
         "total_steps": 4,
@@ -290,8 +301,237 @@ def test_metrics_to_dict_returns_ordinary_json_serializable_values() -> None:
             "PRECONDITION_FAILED": 1,
             "SUCCEEDED": 3,
         },
+        "milestone_counts": {
+            "ambiguous_timeouts": 1,
+            "orders_confirmed": 1,
+        },
     }
 
     # Verify JSON round-trip succeeds with ordinary stdlib types.
     encoded = json.dumps(as_dict)
     assert json.loads(encoded) == as_dict
+
+
+def test_milestone_counts_track_confirmed_cancelled_refunded_timeout_and_replay() -> None:
+    accumulator = _MetricsAccumulator()
+
+    # Run 1:
+    # - ORD-1: reserve -> timeout -> idempotent replay -> confirm -> cancel (confirmed + refunded)
+    # - ORD-2: reserve -> charge -> cancel without confirming (refunded only, NOT confirmed_orders_cancelled)
+    # - ORD-3: reserve -> failed confirm (rejected) -> cancel unpaid (neither confirmed nor refunded)
+    # - ORD-4: reserve -> confirm (stays confirmed; must not leak into Run 2)
+    accumulator.record_history(
+        [
+            OperationHistoryEntry(
+                step=1,
+                operation=ReserveInventory(order_id="ORD-1", sku="SKU-1", quantity=1),
+                result=OperationResult(
+                    executed=True,
+                    outcome=OperationOutcome.SUCCEEDED,
+                    message="Reserved ORD-1.",
+                ),
+            ),
+            OperationHistoryEntry(
+                step=2,
+                operation=ChargePayment(
+                    order_id="ORD-1",
+                    idempotency_key="key-1",
+                    simulate_timeout=True,
+                ),
+                result=OperationResult(
+                    executed=True,
+                    outcome=OperationOutcome.AMBIGUOUS_TIMEOUT,
+                    message="Timed out.",
+                ),
+            ),
+            OperationHistoryEntry(
+                step=3,
+                operation=RetryPayment(order_id="ORD-1"),
+                result=OperationResult(
+                    executed=True,
+                    outcome=OperationOutcome.IDEMPOTENT_REPLAY,
+                    message="Replayed PAY-1.",
+                ),
+            ),
+            OperationHistoryEntry(
+                step=4,
+                operation=ConfirmOrder(order_id="ORD-1"),
+                result=OperationResult(
+                    executed=True,
+                    outcome=OperationOutcome.SUCCEEDED,
+                    message="Confirmed ORD-1.",
+                ),
+            ),
+            OperationHistoryEntry(
+                step=5,
+                operation=CancelOrder(order_id="ORD-1"),
+                result=OperationResult(
+                    executed=True,
+                    outcome=OperationOutcome.SUCCEEDED,
+                    message="Cancelled ORD-1.",
+                    details={"refunded_payment_ids": ["PAY-1"]},
+                ),
+            ),
+            OperationHistoryEntry(
+                step=6,
+                operation=CancelOrder(order_id="ORD-1"),
+                result=OperationResult(
+                    executed=False,
+                    outcome=OperationOutcome.PRECONDITION_FAILED,
+                    message="Already cancelled.",
+                ),
+            ),
+            OperationHistoryEntry(
+                step=7,
+                operation=CancelOrder(order_id="ORD-2"),
+                result=OperationResult(
+                    executed=True,
+                    outcome=OperationOutcome.SUCCEEDED,
+                    message="Cancelled paid pending ORD-2.",
+                    details={"refunded_payment_ids": ["PAY-2"]},
+                ),
+            ),
+            OperationHistoryEntry(
+                step=8,
+                operation=ConfirmOrder(order_id="ORD-3"),
+                result=OperationResult(
+                    executed=False,
+                    outcome=OperationOutcome.PRECONDITION_FAILED,
+                    message="Unpaid order cannot confirm.",
+                ),
+            ),
+            OperationHistoryEntry(
+                step=9,
+                operation=CancelOrder(order_id="ORD-3"),
+                result=OperationResult(
+                    executed=True,
+                    outcome=OperationOutcome.SUCCEEDED,
+                    message="Cancelled unpaid ORD-3.",
+                    details={"refunded_payment_ids": []},
+                ),
+            ),
+            OperationHistoryEntry(
+                step=10,
+                operation=ConfirmOrder(order_id="ORD-4"),
+                result=OperationResult(
+                    executed=True,
+                    outcome=OperationOutcome.SUCCEEDED,
+                    message="Confirmed ORD-4.",
+                ),
+            ),
+        ]
+    )
+
+    # Run 2: cancels ORD-4 without confirming it in Run 2.
+    # Confirmed order tracking must be scoped per run, so this must NOT count
+    # as confirmed_orders_cancelled.
+    accumulator.record_history(
+        [
+            OperationHistoryEntry(
+                step=1,
+                operation=CancelOrder(order_id="ORD-4"),
+                result=OperationResult(
+                    executed=True,
+                    outcome=OperationOutcome.SUCCEEDED,
+                    message="Cancelled unconfirmed ORD-4 in run 2.",
+                    details={"refunded_payment_ids": []},
+                ),
+            ),
+        ]
+    )
+
+    metrics = accumulator.build()
+    assert metrics.runs == 2
+    assert metrics.total_steps == 11
+    assert metrics.executed_steps == 9
+    assert metrics.precondition_failed_steps == 2
+    assert metrics.milestone_counts == {
+        "ambiguous_timeouts": 1,
+        "confirmed_orders_cancelled": 1,
+        "idempotent_replays": 1,
+        "orders_confirmed": 2,
+        "refunded_cancellations": 2,
+    }
+
+
+def test_format_summary_for_empty_and_populated_metrics() -> None:
+    empty_summary = ExplorationMetrics().format_summary()
+    assert empty_summary == "\n".join(
+        [
+            "Exploration Metrics Summary",
+            "  Runs observed: 0",
+            "  Steps: 0 total (0 executed, 0 precondition failed, 0 other rejected)",
+            "  Execution rate: 0.0%",
+            "  Operations:",
+            "    (none)",
+            "  Outcomes:",
+            "    (none)",
+            "  Milestones:",
+            "    (none)",
+        ]
+    )
+
+    populated = ExplorationMetrics(
+        runs=3,
+        total_steps=4,
+        executed_steps=3,
+        precondition_failed_steps=1,
+        other_rejected_steps=0,
+        operation_counts={"ReserveInventory": 2, "ConfirmOrder": 2},
+        outcome_counts={"SUCCEEDED": 3, "PRECONDITION_FAILED": 1},
+        milestone_counts={
+            "orders_confirmed": 1,
+            "ambiguous_timeouts": 0,
+        },
+    )
+    assert populated.format_summary() == "\n".join(
+        [
+            "Exploration Metrics Summary",
+            "  Runs observed: 3",
+            "  Steps: 4 total (3 executed, 1 precondition failed, 0 other rejected)",
+            "  Execution rate: 75.0%",
+            "  Operations:",
+            "    ConfirmOrder: 2",
+            "    ReserveInventory: 2",
+            "  Outcomes:",
+            "    PRECONDITION_FAILED: 1",
+            "    SUCCEEDED: 3",
+            "  Milestones:",
+            "    ambiguous_timeouts: 0",
+            "    orders_confirmed: 1",
+        ]
+    )
+
+
+def test_stateful_run_populates_milestone_counts_schema_and_summary() -> None:
+    result = run_scenario(
+        idempotent_payment_scenario(),
+        max_examples=20,
+        stateful_step_count=15,
+        derandomize=True,
+    )
+
+    assert result.passed is True
+    assert result.metrics is not None
+    expected_keys = [
+        "ambiguous_timeouts",
+        "confirmed_orders_cancelled",
+        "idempotent_replays",
+        "orders_confirmed",
+        "refunded_cancellations",
+    ]
+    assert list(result.metrics.milestone_counts.keys()) == expected_keys
+    assert all(
+        isinstance(value, int) and value >= 0
+        for value in result.metrics.milestone_counts.values()
+    )
+
+    serialized = result.metrics.to_dict()
+    assert list(serialized["milestone_counts"].keys()) == expected_keys
+    assert json.loads(json.dumps(serialized)) == serialized
+
+    summary = result.metrics.format_summary()
+    assert "Exploration Metrics Summary" in summary
+    assert "Milestones:" in summary
+    for key in expected_keys:
+        assert f"    {key}: " in summary
