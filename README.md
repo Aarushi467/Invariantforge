@@ -1,13 +1,13 @@
-# InvariantForge — Milestone 1: Core Testing Engine
+# InvariantForge
 
-**InvariantForge** is a stateful API correctness testing engine. This repository
-contains **Milestone 1**, a modeled-system prototype that automatically generates
-sequences of e-commerce operations using Hypothesis stateful testing, executes
-them against a simulated backend, checks business invariants after every step,
-and produces minimal reproducible failure reports when invariants break.
+**InvariantForge** is a stateful API correctness testing engine prototype built
+with Python and Hypothesis. It generates state-aware sequences of e-commerce
+operations, executes them against a simulated in-memory backend, checks business
+invariants after every step, halts with a structured reproducible failure report
+when an invariant breaks, and collects passive exploration metrics across runs.
 
-> Note: This milestone is a modeled-system prototype — not yet a general-purpose
-> HTTP API or concurrency testing platform.
+> Note: InvariantForge is currently an in-memory modeled-system prototype — not
+> a live HTTP API testing tool or a concurrency testing platform.
 
 ## The Problem
 
@@ -22,9 +22,11 @@ A classic example is an **ambiguous payment timeout**:
 4. Without idempotency-key deduplication, the server charges the order a second
    time.
 
-InvariantForge models the system's operations and business invariants, then lets
-Hypothesis explore arbitrary sequences of operations to discover such bugs
-automatically and shrink them to minimal, deterministic reproduction traces.
+InvariantForge models the system's operations and business invariants, uses
+Hypothesis to explore sequences of operations with state-aware target selection,
+shrinks failing sequences into reproducible traces, and records passive
+exploration metrics so you can inspect what operations, outcomes, and lifecycle
+milestones were exercised.
 
 ## Architecture
 
@@ -38,13 +40,15 @@ invariantforge/
 │       ├── models.py         # Typed domain state (Inventory, Order, Reservation, PaymentRecord)
 │       ├── operations.py     # 6 typed operations, preconditions, buggy & idempotent payment processors
 │       ├── invariants.py     # 5 standalone business invariant validation functions
-│       ├── engine.py         # InvariantEngine, FailureReport, and Hypothesis RuleBasedStateMachine
+│       ├── engine.py         # InvariantEngine, FailureReport, ExplorationMetrics, and Hypothesis state machine
 │       └── scenarios.py      # Predefined buggy/idempotent scenarios and replay helpers
 ├── tests/
 │   ├── __init__.py
-│   ├── test_invariants.py    # Unit tests for all 5 invariants
-│   ├── test_engine.py        # Operation semantics, engine halt/reporting, stateful tests
-│   └── test_bug_detection.py # Automated Hypothesis discovery of the double-charge bug & fix verification
+│   ├── test_invariants.py          # Unit tests for all 5 invariants
+│   ├── test_engine.py              # Operation semantics, engine halt/reporting, stateful tests
+│   ├── test_bug_detection.py       # Automated Hypothesis discovery of the double-charge bug & fix verification
+│   ├── test_sequence_generation.py # State-aware target selection, order accounting, and boundary quantities
+│   └── test_exploration_metrics.py # Passive exploration metrics, milestone counts, summary, and serialization
 ├── docs/
 │   └── architecture.md
 ├── pyproject.toml
@@ -68,6 +72,53 @@ invariantforge/
 3. **Confirmed order reservation** (`check_confirmed_orders_have_valid_reservation`): Every confirmed order holds a matching active reservation.
 4. **Cancelled order not confirmed** (`check_cancelled_orders_not_confirmed`): A cancelled order never remains confirmed.
 5. **Payment/order consistency** (`check_payment_and_order_state_consistency`): Payment ledger records and order payment/lifecycle states remain mutually consistent.
+
+## Exploration Metrics
+
+`run_stateful_test()` and `run_scenario()` return a `StatefulTestResult` whose
+optional `metrics` attribute holds an `ExplorationMetrics` snapshot collected
+passively from recorded `InvariantEngine` histories during state-machine
+teardown. Metrics are returned on both passing runs and caught invariant-failure
+runs.
+
+### Available Metrics
+
+- `runs` — Number of state-machine instances whose `teardown()` was observed.
+- `total_steps` — Total recorded operation history entries, including rejected attempts.
+- `executed_steps` — Entries where `entry.result.executed` is `True`.
+- `precondition_failed_steps` — Entries with outcome `OperationOutcome.PRECONDITION_FAILED`.
+- `other_rejected_steps` — Entries where `entry.result.executed` is `False` and the outcome is not `PRECONDITION_FAILED`.
+- `execution_rate` — `executed_steps / total_steps` (or `0.0` when `total_steps == 0`).
+- `operation_counts` — Attempted operations grouped by operation class name.
+- `outcome_counts` — Recorded entries grouped by `OperationOutcome.value`.
+- `milestone_counts` — Executed lifecycle milestone counts:
+  - `orders_confirmed` — Executed `ConfirmOrder` operations.
+  - `confirmed_orders_cancelled` — Executed `CancelOrder` operations on orders confirmed earlier in the same state-machine run.
+  - `refunded_cancellations` — Executed `CancelOrder` operations that refunded one or more settled payments.
+  - `ambiguous_timeouts` — Executed operations ending in `OperationOutcome.AMBIGUOUS_TIMEOUT`.
+  - `idempotent_replays` — Executed operations ending in `OperationOutcome.IDEMPOTENT_REPLAY`.
+
+> Important: Metrics aggregate **all** state-machine instances observed during a
+> Hypothesis run, including exploration examples, shrinking attempts, and
+> counterexample replay instances. `runs` is not a count of unique test cases or
+> successful Hypothesis examples.
+
+### Accessing Metrics
+
+```python
+from invariantforge.scenarios import idempotent_payment_scenario, run_scenario
+
+result = run_scenario(idempotent_payment_scenario())
+assert result.passed
+assert result.metrics is not None
+
+print(result.metrics.format_summary())
+metrics_dict = result.metrics.to_dict()
+```
+
+`format_summary()` returns a deterministic human-readable summary of runs,
+steps, execution rate, operations, outcomes, and milestones. `to_dict()` returns
+a JSON-serializable dictionary with sorted count mappings.
 
 ## Setup
 
@@ -93,6 +144,8 @@ Run a specific test module:
 pytest -v tests/test_invariants.py
 pytest -v tests/test_engine.py
 pytest -v tests/test_bug_detection.py
+pytest -v tests/test_sequence_generation.py
+pytest -v tests/test_exploration_metrics.py
 ```
 
 ## Example: Inspecting a Bug Discovery Report Programmatically
@@ -104,11 +157,13 @@ result = run_scenario(buggy_timeout_payment_scenario())
 assert not result.passed
 assert result.failure_report is not None
 print(result.failure_report.format_report())
+if result.metrics is not None:
+    print(result.metrics.format_summary())
 ```
 
-## Current Limitations (Milestone 1)
+## Current Limitations
 
 - Executes against an in-memory simulated Python model rather than real HTTP APIs or databases.
-- Operations run sequentially; concurrent/interleaved execution is planned for later milestones.
+- Operations run sequentially; concurrent or interleaved execution is not yet implemented.
 - Faults (timeouts and payment failures) are simulated via explicit operation flags rather than live network fault injection.
-- Domain operations and invariants are coded specifically for the e-commerce model.
+- Domain operations, invariants, and lifecycle milestones are defined specifically for this modeled e-commerce workflow.

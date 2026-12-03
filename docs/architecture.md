@@ -1,19 +1,20 @@
-# InvariantForge Architecture (Milestone 1)
+# InvariantForge Architecture
 
 ## Overview
 
-InvariantForge Milestone 1 is a modeled-system prototype of a stateful API
+InvariantForge is an in-memory modeled-system prototype of a stateful API
 correctness testing engine. Rather than asserting isolated happy-path unit
-examples, it uses Hypothesis's `RuleBasedStateMachine` to generate sequences of
-domain operations, executes them against a simulated e-commerce backend, checks
-business invariants after every single step, and halts immediately with a
-minimal reproducible failure report when any invariant is violated.
+examples, it uses Hypothesis's `RuleBasedStateMachine` with state-aware target
+selection to generate sequences of domain operations, executes them against a
+simulated e-commerce backend, checks business invariants after every single
+step, halts immediately with a reproducible failure report when any invariant is
+violated, and collects passive operation and milestone metrics across runs.
 
 ## Separation of Concerns
 
 The codebase separates **system behavior**, **business invariants**, **test
-execution**, and **scenario configuration** into distinct modules under
-`src/invariantforge/`:
+execution and metrics**, and **scenario configuration** into distinct modules
+under `src/invariantforge/`:
 
 ```text
 models.py       -> Pure typed state dataclasses and enums (no test logic)
@@ -21,13 +22,16 @@ operations.py   -> Command dataclasses, explicit preconditions, state transition
                    and swappable PaymentProcessor implementations
 invariants.py   -> Standalone validation functions returning InvariantViolation | None
 engine.py       -> InvariantEngine (history, invariant loop, halt-on-failure,
-                   FailureReport) and Hypothesis EcommerceStateMachine
+                   FailureReport), ExplorationMetrics + _MetricsAccumulator,
+                   and Hypothesis EcommerceStateMachine
 scenarios.py    -> Named ScenarioConfig presets, engine/state-machine builders,
                    and deterministic replay helpers
 ```
 
 This separation ensures that system logic does not depend on Hypothesis or
-pytest, and invariant checks inspect state purely as external observers.
+pytest, invariant checks inspect state purely as external observers, and
+exploration metrics are collected passively from recorded histories without
+altering execution or invariant checking.
 
 ## State Model (`models.py`)
 
@@ -138,34 +142,134 @@ check_all_invariants(state, invariants)
 
 ### Hypothesis Stateful Exploration
 
-`EcommerceStateMachine` subclasses `hypothesis.stateful.RuleBasedStateMachine`:
+`EcommerceStateMachine` subclasses `hypothesis.stateful.RuleBasedStateMachine`
+and drives `InvariantEngine` directly using **state-aware eligible-target
+selection** (it does not use a flat `Bundle("orders")` or `assume()`):
 
-- A `Bundle("orders")` tracks successfully reserved order IDs.
 - Six `@rule` methods dispatch typed operations (`ReserveInventory`,
   `ReleaseInventory`, `ChargePayment`, `RetryPayment`, `ConfirmOrder`,
   `CancelOrder`) through `self.engine.execute(..., raise_on_violation=True)`.
-- `@precondition` guards keep exploration focused on reachable transitions
-  (e.g., `retry_payment` activates when at least one order is in
-  `TIMEOUT_AMBIGUOUS` or `FAILED`).
-- An `@invariant()` method provides an additional Hypothesis-level verification
-  hook.
+- Each rule is gated by a `@precondition` backed by a deterministic, sorted
+  eligible-target helper derived from `self.engine.state`:
+  - `_eligible_skus_for_reserve()` (SKUs with available stock `> 0`), paired
+    with `_active_order_count() < self.max_orders` so active non-cancelled
+    orders stay bounded without causing Hypothesis `InvalidDefinition`
+    dead-ends if all created orders are cancelled.
+  - `_eligible_orders_for_release()` (unconfirmed orders with an `ACTIVE`
+    reservation).
+  - `_eligible_orders_for_charge()` (`PENDING`, `UNPAID`, `ACTIVE` reservation).
+  - `_eligible_orders_for_retry()` (`PENDING`, `ACTIVE` reservation, and either
+    `TIMEOUT_AMBIGUOUS` with `pending_idempotency_key` or `FAILED`).
+  - `_eligible_orders_for_confirm()` (`PENDING`, `PAID`, `payment_id` set,
+    `ACTIVE` reservation).
+  - `_eligible_orders_for_cancel()` (orders whose status is not `CANCELLED`).
+- Each rule draws a small integer index (`st.integers(min_value=0, max_value=15)`)
+  and selects `eligible[idx % len(eligible)]`.
+- In `reserve_inventory`, `_choose_reserve_quantity(available, quantity_choice)`
+  maps `0 -> 1` (minimum quantity), `1 -> available` (exact stock depletion to
+  `0`), and `>= 2 -> 1 + ((quantity_choice - 2) % available)`. `_order_counter`
+  is incremented only when `entry.result.executed` is `True`, so failed
+  reservations do not consume order numbers or active order slots.
+- An `@invariant()` method (`check_all_invariants_hold`) provides an additional
+  Hypothesis-level verification check across transitions.
 
-When `InvariantViolationError` is raised, Hypothesis automatically **shrinks**
-the failing sequence to a minimal counterexample (typically 3 steps for the
-timeout double-charge bug: `ReserveInventory` -> `ChargePayment(timeout=True)`
--> `RetryPayment`). `run_stateful_test()` captures the shrunk `FailureReport`,
-whose `operation_sequence` can be replayed deterministically via
-`replay_sequence_for_scenario()`.
+When `InvariantViolationError` is raised, Hypothesis shrinks the failing
+sequence before re-raising. `run_stateful_test()` captures the resulting
+`FailureReport`, whose `operation_sequence` can be replayed deterministically
+via `replay_sequence_for_scenario()`.
 
-## Milestone 1 Scope and Limitations
+### Exploration Metrics (`ExplorationMetrics` & `_MetricsAccumulator`)
 
-This milestone is intentionally a modeled-system prototype:
+`run_stateful_test()` collects passive exploration metrics without modifying
+`InvariantEngine.execute()`, operation rules, preconditions, or invariant
+checking:
 
-- All operations run sequentially in-memory against a Python state model rather
-  than against live HTTP endpoints or a database.
-- True multi-threaded / async race-condition scheduling (interleaving concurrent
-  requests) is not yet implemented.
-- Payment timeouts are simulated explicitly via operation flags rather than
-  injected by a network fault proxy.
-- The domain is fixed to the modeled e-commerce checkout workflow rather than
-  loaded dynamically from an OpenAPI or user-supplied specification.
+```text
+run_stateful_test(state_machine_cls)
+   │
+   ├── creates local _MetricsAccumulator()
+   ├── wraps state_machine_cls in MetricsCollectingStateMachine
+   │     (overrides teardown() only -> accumulator.record_history(self.engine.history))
+   ├── runs Hypothesis run_state_machine_as_test(...)
+   └── builds a frozen ExplorationMetrics dataclass snapshot -> attached to StatefulTestResult.metrics
+```
+
+Because `MetricsCollectingStateMachine` overrides only `teardown()` (calling
+`super().teardown()` inside a `finally` block), it observes `self.engine.history`
+once per completed state-machine instance without altering Hypothesis rule
+selection or draw streams.
+
+#### Recorded Fields
+
+`ExplorationMetrics` (a frozen dataclass exported from `invariantforge`) records:
+
+- `runs`: Number of state-machine instances whose `teardown()` was observed.
+- `total_steps`: Total `OperationHistoryEntry` records observed across all runs.
+- `executed_steps`: Entries where `entry.result.executed` is `True`.
+- `precondition_failed_steps`: Entries where `entry.result.outcome == OperationOutcome.PRECONDITION_FAILED`.
+- `other_rejected_steps`: Entries where `entry.result.executed` is `False` and `outcome != PRECONDITION_FAILED`.
+- `execution_rate`: Computed property `executed_steps / total_steps` (`0.0` when `total_steps == 0`).
+- `operation_counts`: Attempted operations grouped by operation class name (sorted).
+- `outcome_counts`: Entries grouped by `entry.result.outcome.value` (sorted).
+- `milestone_counts`: Executed domain lifecycle milestone counts (sorted).
+
+`ExplorationMetrics` exposes `to_dict()` (returning plain JSON-serializable
+values with sorted count dicts) and `format_summary()` (returning a
+deterministic human-readable summary). `StatefulTestResult.metrics` defaults to
+`None` for backward compatibility and is populated by `run_stateful_test()` on
+both passing runs and caught invariant-failure runs.
+
+#### Lifecycle Milestones and Counting Semantics
+
+Inside `_MetricsAccumulator.record_history(history)`, entries where
+`entry.result.executed` is `False` are counted in `total_steps`,
+`operation_counts`, `outcome_counts`, and the rejection counters, but **do not**
+contribute to `milestone_counts`. For executed entries (`entry.result.executed
+is True`), `_MetricsAccumulator` tracks five milestones (initialized to `0` for
+every run):
+
+1. `orders_confirmed`: Incremented for every executed `ConfirmOrder`. Its
+   `order_id` is added to a per-run `confirmed_order_ids` set.
+2. `confirmed_orders_cancelled`: Incremented for every executed `CancelOrder`
+   whose `order_id` is currently in that run's `confirmed_order_ids` set (and
+   then discarded from the set). Scoping `confirmed_order_ids` per
+   `record_history()` call prevents confirmation state from leaking across
+   separate state-machine instances.
+3. `refunded_cancellations`: Incremented for every executed `CancelOrder` whose
+   `entry.result.details.get("refunded_payment_ids")` is truthy (non-empty).
+4. `ambiguous_timeouts`: Incremented for every executed entry with
+   `OperationOutcome.AMBIGUOUS_TIMEOUT`.
+5. `idempotent_replays`: Incremented for every executed entry with
+   `OperationOutcome.IDEMPOTENT_REPLAY`.
+
+> Aggregation semantics: Because Hypothesis instantiates and tears down the
+> state machine across exploration examples, shrinking trials, and final
+> counterexample replays, `ExplorationMetrics` aggregates **all** observed
+> state-machine instances from the Hypothesis session. `runs` does not mean
+> unique test cases or successful Hypothesis examples.
+
+## Implemented Functionality vs. Future Plans
+
+### Implemented Today
+
+- In-memory e-commerce state model, 6 typed operations with explicit
+  preconditions, and swappable `BuggyPaymentProcessor` /
+  `IdempotentPaymentProcessor` implementations.
+- 5 standalone business invariant checks enforced after every operation.
+- Sequential `InvariantEngine` with halt-on-violation `FailureReport` and
+  deterministic sequence replay (`replay_sequence_for_scenario()`).
+- Hypothesis `RuleBasedStateMachine` with state-aware eligible-target selection
+  and boundary reservation quantities.
+- Passive `ExplorationMetrics` (activity counts, outcome counts, 5 lifecycle
+  milestones, `to_dict()`, and `format_summary()`).
+
+### Not Yet Implemented (Future Work)
+
+- Targeted negative-path / invalid-operation probes during Hypothesis stateful
+  exploration (precondition rejections are currently verified via unit tests).
+- Configurable generation policies or comparative baseline benchmarks.
+- Execution against live HTTP APIs, real payment gateways, or relational
+  databases.
+- Concurrent or interleaved multi-threaded/async race-condition scheduling.
+- Live network fault injection or dynamic loading of external API
+  specifications.
