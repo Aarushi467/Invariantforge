@@ -1,5 +1,14 @@
 """InvariantForge: stateful API correctness testing engine (Milestone 1)."""
 
+from invariantforge.artifacts import (
+    FAILURE_ARTIFACT_SCHEMA_VERSION,
+    FailureArtifact,
+    failure_artifact_from_dict,
+    failure_artifact_from_report,
+    load_failure_artifact,
+    replay_failure_artifact,
+    save_failure_artifact,
+)
 from invariantforge.engine import (
     CoverageGuidedStateMachine,
     EcommerceStateMachine,
@@ -57,6 +66,7 @@ from invariantforge.operations import (
     RetryPayment,
     check_preconditions,
     execute_operation,
+    operation_from_dict,
 )
 from invariantforge.probes import (
     ProbeGenerationError,
@@ -84,6 +94,8 @@ __all__ = [
     "EcommerceStateMachine",
     "ExecutionReport",
     "ExplorationMetrics",
+    "FAILURE_ARTIFACT_SCHEMA_VERSION",
+    "FailureArtifact",
     "FailureReport",
     "IdempotentPaymentProcessor",
     "InvariantCheck",
@@ -126,12 +138,18 @@ __all__ = [
     "create_engine_for_scenario",
     "create_state_machine",
     "execute_operation",
+    "failure_artifact_from_dict",
+    "failure_artifact_from_report",
     "idempotent_payment_scenario",
+    "load_failure_artifact",
+    "operation_from_dict",
     "prioritize_targets",
     "rank_eligible_operations",
+    "replay_failure_artifact",
     "replay_sequence_for_scenario",
     "run_scenario",
     "run_stateful_test",
+    "save_failure_artifact",
     "summarize_run_coverage",
     "validate_negative_probe",
 ]

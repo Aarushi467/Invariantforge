@@ -8,6 +8,7 @@ can be swapped cleanly under the exact same system rules.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Protocol
@@ -162,6 +163,158 @@ Operation = (
     | ConfirmOrder
     | CancelOrder
 )
+
+
+def _require_str(data: Mapping[str, Any], field_name: str, op_name: str) -> str:
+    if field_name not in data:
+        raise ValueError(f"{op_name} is missing required field {field_name!r}.")
+    value = data[field_name]
+    if not isinstance(value, str):
+        raise ValueError(
+            f"{op_name}.{field_name} must be a str, got {type(value).__name__}."
+        )
+    return value
+
+
+def _require_optional_str(
+    data: Mapping[str, Any],
+    field_name: str,
+    op_name: str,
+) -> str | None:
+    if field_name not in data:
+        raise ValueError(f"{op_name} is missing required field {field_name!r}.")
+    value = data[field_name]
+    if value is not None and not isinstance(value, str):
+        raise ValueError(
+            f"{op_name}.{field_name} must be a str or None, got {type(value).__name__}."
+        )
+    return value
+
+
+def _require_int(data: Mapping[str, Any], field_name: str, op_name: str) -> int:
+    if field_name not in data:
+        raise ValueError(f"{op_name} is missing required field {field_name!r}.")
+    value = data[field_name]
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise ValueError(
+            f"{op_name}.{field_name} must be an int, got {type(value).__name__}."
+        )
+    return value
+
+
+def _require_bool(data: Mapping[str, Any], field_name: str, op_name: str) -> bool:
+    if field_name not in data:
+        raise ValueError(f"{op_name} is missing required field {field_name!r}.")
+    value = data[field_name]
+    if not isinstance(value, bool):
+        raise ValueError(
+            f"{op_name}.{field_name} must be a bool, got {type(value).__name__}."
+        )
+    return value
+
+
+def _check_exact_keys(
+    data: Mapping[str, Any],
+    expected_keys: frozenset[str],
+    op_name: str,
+) -> None:
+    actual_keys = frozenset(data.keys())
+    missing = sorted(expected_keys - actual_keys)
+    if missing:
+        raise ValueError(f"{op_name} is missing required field(s): {missing}.")
+    unexpected = sorted(actual_keys - expected_keys)
+    if unexpected:
+        raise ValueError(f"{op_name} has unexpected field(s): {unexpected}.")
+
+
+def operation_from_dict(data: Mapping[str, Any]) -> Operation:
+    """Strictly deserialize a dictionary produced by ``Operation.to_dict()``.
+
+    Supports all six modeled operations and preserves every field exactly.
+    Raises ``ValueError`` for non-mapping inputs, unknown operation types,
+    missing or unexpected fields, or invalid field types.
+    """
+    if not isinstance(data, Mapping):
+        raise ValueError(
+            f"Operation payload must be a mapping, got {type(data).__name__}."
+        )
+    if "operation" not in data:
+        raise ValueError("Operation payload is missing required field 'operation'.")
+
+    op_name = data["operation"]
+    if not isinstance(op_name, str):
+        raise ValueError(
+            f"Field 'operation' must be a str, got {type(op_name).__name__}."
+        )
+
+    if op_name == "ReserveInventory":
+        _check_exact_keys(
+            data,
+            frozenset({"operation", "order_id", "sku", "quantity", "unit_price_cents"}),
+            op_name,
+        )
+        return ReserveInventory(
+            order_id=_require_str(data, "order_id", op_name),
+            sku=_require_str(data, "sku", op_name),
+            quantity=_require_int(data, "quantity", op_name),
+            unit_price_cents=_require_int(data, "unit_price_cents", op_name),
+        )
+
+    if op_name == "ReleaseInventory":
+        _check_exact_keys(data, frozenset({"operation", "order_id"}), op_name)
+        return ReleaseInventory(order_id=_require_str(data, "order_id", op_name))
+
+    if op_name == "ChargePayment":
+        _check_exact_keys(
+            data,
+            frozenset(
+                {
+                    "operation",
+                    "order_id",
+                    "idempotency_key",
+                    "simulate_timeout",
+                    "simulate_failure",
+                }
+            ),
+            op_name,
+        )
+        return ChargePayment(
+            order_id=_require_str(data, "order_id", op_name),
+            idempotency_key=_require_str(data, "idempotency_key", op_name),
+            simulate_timeout=_require_bool(data, "simulate_timeout", op_name),
+            simulate_failure=_require_bool(data, "simulate_failure", op_name),
+        )
+
+    if op_name == "RetryPayment":
+        _check_exact_keys(
+            data,
+            frozenset(
+                {
+                    "operation",
+                    "order_id",
+                    "idempotency_key",
+                    "simulate_timeout",
+                    "simulate_failure",
+                }
+            ),
+            op_name,
+        )
+        return RetryPayment(
+            order_id=_require_str(data, "order_id", op_name),
+            idempotency_key=_require_optional_str(data, "idempotency_key", op_name),
+            simulate_timeout=_require_bool(data, "simulate_timeout", op_name),
+            simulate_failure=_require_bool(data, "simulate_failure", op_name),
+        )
+
+    if op_name == "ConfirmOrder":
+        _check_exact_keys(data, frozenset({"operation", "order_id"}), op_name)
+        return ConfirmOrder(order_id=_require_str(data, "order_id", op_name))
+
+    if op_name == "CancelOrder":
+        _check_exact_keys(data, frozenset({"operation", "order_id"}), op_name)
+        return CancelOrder(order_id=_require_str(data, "order_id", op_name))
+
+    raise ValueError(f"Unknown operation type: {op_name!r}.")
 
 
 # ---------------------------------------------------------------------------
