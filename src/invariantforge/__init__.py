@@ -1,6 +1,7 @@
 """InvariantForge: stateful API correctness testing engine (Milestone 1)."""
 
 from invariantforge.engine import (
+    CoverageGuidedStateMachine,
     EcommerceStateMachine,
     ExecutionReport,
     ExplorationMetrics,
@@ -11,6 +12,12 @@ from invariantforge.engine import (
     StatefulTestResult,
     create_state_machine,
     run_stateful_test,
+)
+from invariantforge.guidance import (
+    RunCoverageState,
+    prioritize_targets,
+    rank_eligible_operations,
+    summarize_run_coverage,
 )
 from invariantforge.invariants import (
     DEFAULT_INVARIANTS,
@@ -65,6 +72,7 @@ __all__ = [
     "CancelOrder",
     "ChargePayment",
     "ConfirmOrder",
+    "CoverageGuidedStateMachine",
     "DEFAULT_INVARIANTS",
     "EcommerceStateMachine",
     "ExecutionReport",
@@ -90,6 +98,7 @@ __all__ = [
     "ReservationStatus",
     "ReserveInventory",
     "RetryPayment",
+    "RunCoverageState",
     "ScenarioConfig",
     "StatefulTestResult",
     "SystemState",
@@ -107,7 +116,10 @@ __all__ = [
     "create_state_machine",
     "execute_operation",
     "idempotent_payment_scenario",
+    "prioritize_targets",
+    "rank_eligible_operations",
     "replay_sequence_for_scenario",
     "run_scenario",
     "run_stateful_test",
+    "summarize_run_coverage",
 ]
