@@ -15,6 +15,8 @@ from invariantforge.engine import (
     EcommerceStateMachine,
     ExecutionReport,
     InvariantEngine,
+    ProbingCoverageGuidedStateMachine,
+    ProbingEcommerceStateMachine,
     StatefulTestResult,
     create_state_machine,
     run_stateful_test,
@@ -115,7 +117,13 @@ def build_state_machine_for_scenario(
     scenario: ScenarioConfig,
     *,
     coverage_guided: bool = False,
-) -> type[EcommerceStateMachine | CoverageGuidedStateMachine]:
+    enable_negative_probes: bool = False,
+) -> type[
+    EcommerceStateMachine
+    | CoverageGuidedStateMachine
+    | ProbingEcommerceStateMachine
+    | ProbingCoverageGuidedStateMachine
+]:
     """Create a Hypothesis ``RuleBasedStateMachine`` subclass for ``scenario``."""
     return create_state_machine(  # type: ignore[return-value]
         scenario_name=scenario.name,
@@ -126,6 +134,7 @@ def build_state_machine_for_scenario(
         allow_failures=scenario.allow_failures,
         max_orders=scenario.max_orders,
         coverage_guided=coverage_guided,
+        enable_negative_probes=enable_negative_probes,
     )
 
 
@@ -137,11 +146,13 @@ def run_scenario(
     derandomize: bool = False,
     raise_on_violation: bool = False,
     coverage_guided: bool = False,
+    enable_negative_probes: bool = False,
 ) -> StatefulTestResult:
     """Run Hypothesis stateful exploration for ``scenario``."""
     state_machine_cls = build_state_machine_for_scenario(
         scenario,
         coverage_guided=coverage_guided,
+        enable_negative_probes=enable_negative_probes,
     )
     return run_stateful_test(
         state_machine_cls,
@@ -150,6 +161,7 @@ def run_scenario(
         derandomize=derandomize,
         raise_on_violation=raise_on_violation,
         coverage_guided=coverage_guided,
+        enable_negative_probes=enable_negative_probes,
     )
 
 

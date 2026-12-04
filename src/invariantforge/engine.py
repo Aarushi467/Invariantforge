@@ -58,7 +58,13 @@ from invariantforge.operations import (
     ReleaseInventory,
     ReserveInventory,
     RetryPayment,
+    check_preconditions,
     execute_operation,
+)
+from invariantforge.probes import (
+    ProbeGenerationError,
+    build_negative_probe_candidates,
+    validate_negative_probe,
 )
 
 
@@ -316,6 +322,58 @@ class InvariantViolationError(AssertionError):
         super().__init__(report.format_report())
 
 
+def _state_fingerprint(state: SystemState) -> tuple[Any, ...]:
+    """Return a lightweight immutable fingerprint of ``SystemState``.
+
+    Captures every field of ``SystemState`` (including internal sequence
+    counters) without using ``copy.deepcopy``.
+    """
+    return (
+        tuple(sorted(state.inventory.items())),
+        tuple(
+            (
+                order_id,
+                order.order_id,
+                order.sku,
+                order.quantity,
+                order.amount_cents,
+                order.status,
+                order.confirmed,
+                order.reservation_id,
+                order.payment_id,
+                order.payment_state,
+                order.pending_idempotency_key,
+            )
+            for order_id, order in sorted(state.orders.items())
+        ),
+        tuple(
+            (
+                res_id,
+                res.reservation_id,
+                res.order_id,
+                res.sku,
+                res.quantity,
+                res.status,
+            )
+            for res_id, res in sorted(state.reservations.items())
+        ),
+        tuple(
+            (
+                payment.payment_id,
+                payment.order_id,
+                payment.amount_cents,
+                payment.idempotency_key,
+                payment.status,
+                payment.attempt,
+            )
+            for payment in state.payments
+        ),
+        tuple(sorted(state.idempotency_keys.items())),
+        state._reservation_seq,
+        state._payment_seq,
+    )
+
+
 class InvariantEngine:
     """Executes operations, records history, and checks invariants after every step."""
 
@@ -355,6 +413,12 @@ class InvariantEngine:
     ) -> OperationHistoryEntry:
         """Execute a single operation, record history, and validate invariants.
 
+        Enforces that **every** rejected operation (``result.executed is False``),
+        whether rejected by ``check_preconditions`` or by a ``PaymentProcessor``,
+        leaves ``self.state`` completely unchanged. Uses a lightweight immutable
+        fingerprint instead of ``copy.deepcopy`` and skips fingerprinting on
+        non-payment operations whose preconditions pass.
+
         Raises ``RuntimeError`` if called after the engine has already stopped
         due to an earlier invariant violation.
         """
@@ -363,6 +427,13 @@ class InvariantEngine:
                 "Engine already halted after invariant violation "
                 f"{self.failure_report.violated_invariant.invariant_name!r}."
             )
+
+        may_reject = isinstance(
+            operation, (ChargePayment, RetryPayment)
+        ) or check_preconditions(self.state, operation) is not None
+        fingerprint_before = (
+            _state_fingerprint(self.state) if may_reject else None
+        )
 
         result = execute_operation(self.state, operation, self.payment_processor)
         entry = OperationHistoryEntry(
@@ -373,6 +444,26 @@ class InvariantEngine:
         self.history.append(entry)
 
         violations = self.check_invariants()
+        if (
+            not result.executed
+            and fingerprint_before is not None
+            and _state_fingerprint(self.state) != fingerprint_before
+        ):
+            violations.insert(
+                0,
+                InvariantViolation(
+                    invariant_name="rejected_operation_no_state_mutation",
+                    message=(
+                        f"Rejected operation {type(operation).__name__} "
+                        f"({result.outcome.value}) mutated system state."
+                    ),
+                    details={
+                        "operation": operation.to_dict(),
+                        "outcome": result.outcome.value,
+                    },
+                ),
+            )
+
         if violations:
             report = FailureReport(
                 scenario_name=self.scenario_name,
@@ -606,6 +697,76 @@ class _BaseEcommerceStateMachine(RuleBasedStateMachine):
             raise_on_violation=True,
         )
 
+    def _dispatch_operation(
+        self,
+        *,
+        op_name: str,
+        target: str,
+        quantity_choice: int,
+        unit_price_cents: int,
+        simulate_timeout: bool,
+        simulate_failure: bool,
+    ) -> None:
+        if op_name == "ReserveInventory":
+            available = self.engine.state.inventory[target]
+            quantity = self._choose_reserve_quantity(available, quantity_choice)
+            self._execute_reserve_for_sku(target, quantity, unit_price_cents)
+            return
+        if op_name == "ReleaseInventory":
+            self.engine.execute(
+                ReleaseInventory(order_id=target),
+                raise_on_violation=True,
+            )
+            return
+        if op_name == "ChargePayment":
+            self._execute_charge_for_order(
+                target,
+                simulate_timeout=simulate_timeout,
+                simulate_failure=simulate_failure,
+            )
+            return
+        if op_name == "RetryPayment":
+            self._execute_retry_for_order(
+                target,
+                simulate_timeout=simulate_timeout,
+                simulate_failure=simulate_failure,
+            )
+            return
+        if op_name == "ConfirmOrder":
+            self.engine.execute(
+                ConfirmOrder(order_id=target),
+                raise_on_violation=True,
+            )
+            return
+        if op_name == "CancelOrder":
+            self.engine.execute(
+                CancelOrder(order_id=target),
+                raise_on_violation=True,
+            )
+            return
+        raise ValueError(f"Unknown guided operation name: {op_name!r}")
+
+    def _negative_probe_candidates(self) -> list[Operation]:
+        return build_negative_probe_candidates(self.engine.state, self._skus)
+
+    def _execute_negative_probe(self, probe_idx: int) -> OperationHistoryEntry:
+        candidates = self._negative_probe_candidates()
+        if not candidates:
+            raise ProbeGenerationError(
+                "No negative probe candidates available for the current state."
+            )
+        probe_op = candidates[probe_idx % len(candidates)]
+        validate_negative_probe(self.engine.state, probe_op)
+        entry = self.engine.execute(
+            probe_op,
+            raise_on_violation=True,
+        )
+        if entry.result.executed:
+            raise ProbeGenerationError(
+                f"Negative probe unexpectedly executed: {probe_op!r}."
+            )
+        return entry
+
     @invariant()
     def check_all_invariants_hold(self) -> None:
         """Verify invariants remain valid across every state-machine transition."""
@@ -737,55 +898,6 @@ class CoverageGuidedStateMachine(_BaseEcommerceStateMachine):
     an exploratory branch preserves reachability across all eligible operations.
     """
 
-    def _dispatch_operation(
-        self,
-        *,
-        op_name: str,
-        target: str,
-        quantity_choice: int,
-        unit_price_cents: int,
-        simulate_timeout: bool,
-        simulate_failure: bool,
-    ) -> None:
-        if op_name == "ReserveInventory":
-            available = self.engine.state.inventory[target]
-            quantity = self._choose_reserve_quantity(available, quantity_choice)
-            self._execute_reserve_for_sku(target, quantity, unit_price_cents)
-            return
-        if op_name == "ReleaseInventory":
-            self.engine.execute(
-                ReleaseInventory(order_id=target),
-                raise_on_violation=True,
-            )
-            return
-        if op_name == "ChargePayment":
-            self._execute_charge_for_order(
-                target,
-                simulate_timeout=simulate_timeout,
-                simulate_failure=simulate_failure,
-            )
-            return
-        if op_name == "RetryPayment":
-            self._execute_retry_for_order(
-                target,
-                simulate_timeout=simulate_timeout,
-                simulate_failure=simulate_failure,
-            )
-            return
-        if op_name == "ConfirmOrder":
-            self.engine.execute(
-                ConfirmOrder(order_id=target),
-                raise_on_violation=True,
-            )
-            return
-        if op_name == "CancelOrder":
-            self.engine.execute(
-                CancelOrder(order_id=target),
-                raise_on_violation=True,
-            )
-            return
-        raise ValueError(f"Unknown guided operation name: {op_name!r}")
-
     @precondition(
         lambda self: any(self._eligible_targets_by_operation().values())
     )
@@ -845,6 +957,91 @@ class CoverageGuidedStateMachine(_BaseEcommerceStateMachine):
         )
 
 
+class ProbingEcommerceStateMachine(EcommerceStateMachine):
+    """Unguided state machine extended with targeted negative-path probing."""
+
+    @precondition(lambda self: bool(self._negative_probe_candidates()))
+    @rule(probe_idx=st.integers(min_value=0, max_value=63))
+    def probe_invalid_operation(self, probe_idx: int) -> None:
+        self._execute_negative_probe(probe_idx)
+
+
+class ProbingCoverageGuidedStateMachine(_BaseEcommerceStateMachine):
+    """Coverage-guided state machine with an integrated negative-path probe branch.
+
+    Keeps a single ``@rule`` dispatcher with three branches:
+    - ``mode_draw in {0, 1, 2}``: deterministic within-run coverage guidance
+    - ``mode_draw == 3``: exploratory uniform selection across eligible ops
+    - ``mode_draw == 4``: targeted negative-path probe
+    """
+
+    @precondition(
+        lambda self: any(self._eligible_targets_by_operation().values())
+        or bool(self._negative_probe_candidates())
+    )
+    @rule(
+        mode_draw=st.integers(min_value=0, max_value=4),
+        op_idx=st.integers(min_value=0, max_value=15),
+        target_idx=st.integers(min_value=0, max_value=15),
+        probe_idx=st.integers(min_value=0, max_value=63),
+        quantity_choice=st.integers(min_value=0, max_value=15),
+        unit_price_cents=st.sampled_from([500, 1000, 2500]),
+        simulate_timeout=st.booleans(),
+        simulate_failure=st.booleans(),
+    )
+    def execute_guided_step(
+        self,
+        mode_draw: int,
+        op_idx: int,
+        target_idx: int,
+        probe_idx: int,
+        quantity_choice: int,
+        unit_price_cents: int,
+        simulate_timeout: bool,
+        simulate_failure: bool,
+    ) -> None:
+        if mode_draw == 4:
+            self._execute_negative_probe(probe_idx)
+            return
+
+        eligible_by_op = self._eligible_targets_by_operation()
+        eligible_ops = sorted(
+            op_name for op_name, targets in eligible_by_op.items() if targets
+        )
+        if not eligible_ops:
+            self._execute_negative_probe(probe_idx)
+            return
+
+        if mode_draw < 3:
+            ranked_ops = rank_eligible_operations(
+                eligible_by_op,
+                self.engine.state,
+                self.engine.history,
+                allow_timeouts=self.allow_timeouts,
+            )
+            op_name = ranked_ops[0]
+            prioritized = prioritize_targets(
+                op_name,
+                eligible_by_op[op_name],
+                self.engine.state,
+                self.engine.history,
+            )
+            target = prioritized[0]
+        else:
+            op_name = eligible_ops[op_idx % len(eligible_ops)]
+            targets = eligible_by_op[op_name]
+            target = targets[target_idx % len(targets)]
+
+        self._dispatch_operation(
+            op_name=op_name,
+            target=target,
+            quantity_choice=quantity_choice,
+            unit_price_cents=unit_price_cents,
+            simulate_timeout=simulate_timeout,
+            simulate_failure=simulate_failure,
+        )
+
+
 def create_state_machine(
     *,
     scenario_name: str,
@@ -855,18 +1052,28 @@ def create_state_machine(
     allow_failures: bool = True,
     max_orders: int = 8,
     coverage_guided: bool = False,
+    enable_negative_probes: bool = False,
 ) -> type[_BaseEcommerceStateMachine]:
     """Create a configured state-machine subclass for a scenario."""
     inventory_copy = dict(initial_inventory)
     invariants_tuple = tuple(invariants)
-    base_cls: type[_BaseEcommerceStateMachine] = (
-        CoverageGuidedStateMachine if coverage_guided else EcommerceStateMachine
-    )
+    base_cls: type[_BaseEcommerceStateMachine]
+    if coverage_guided and enable_negative_probes:
+        base_cls = ProbingCoverageGuidedStateMachine
+        prefix = "ProbingGuidedStateMachine"
+    elif coverage_guided:
+        base_cls = CoverageGuidedStateMachine
+        prefix = "GuidedStateMachine"
+    elif enable_negative_probes:
+        base_cls = ProbingEcommerceStateMachine
+        prefix = "ProbingStateMachine"
+    else:
+        base_cls = EcommerceStateMachine
+        prefix = "StateMachine"
 
     class ConfiguredEcommerceStateMachine(base_cls):  # type: ignore[valid-type, misc]
         pass
 
-    prefix = "GuidedStateMachine" if coverage_guided else "StateMachine"
     ConfiguredEcommerceStateMachine.__name__ = f"{prefix}_{scenario_name}"
     ConfiguredEcommerceStateMachine.scenario_name = scenario_name
     ConfiguredEcommerceStateMachine.initial_inventory = inventory_copy
@@ -900,6 +1107,7 @@ def run_stateful_test(
     derandomize: bool = False,
     raise_on_violation: bool = False,
     coverage_guided: bool = False,
+    enable_negative_probes: bool = False,
 ) -> StatefulTestResult:
     """Execute a Hypothesis stateful test run and return a structured result.
 
@@ -907,8 +1115,19 @@ def run_stateful_test(
     failing sequence to a minimal counterexample before re-raising. This helper
     captures that shrunk ``FailureReport`` unless ``raise_on_violation=True``.
     """
+    is_guided_cls = issubclass(
+        state_machine_cls,
+        (CoverageGuidedStateMachine, ProbingCoverageGuidedStateMachine),
+    )
+    is_probing_cls = issubclass(
+        state_machine_cls,
+        (ProbingEcommerceStateMachine, ProbingCoverageGuidedStateMachine),
+    )
+    want_guided = coverage_guided or is_guided_cls
+    want_probing = enable_negative_probes or is_probing_cls
+
     effective_cls = state_machine_cls
-    if coverage_guided and not issubclass(state_machine_cls, CoverageGuidedStateMachine):
+    if want_guided != is_guided_cls or want_probing != is_probing_cls:
         effective_cls = create_state_machine(
             scenario_name=state_machine_cls.scenario_name,
             initial_inventory=state_machine_cls.initial_inventory,
@@ -917,7 +1136,8 @@ def run_stateful_test(
             allow_timeouts=state_machine_cls.allow_timeouts,
             allow_failures=state_machine_cls.allow_failures,
             max_orders=state_machine_cls.max_orders,
-            coverage_guided=True,
+            coverage_guided=want_guided,
+            enable_negative_probes=want_probing,
         )
 
     test_settings = hypothesis_settings(
