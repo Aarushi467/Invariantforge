@@ -9,6 +9,8 @@ from invariantforge.engine import (
     InvariantEngine,
     InvariantViolationError,
     OperationHistoryEntry,
+    ProbingCoverageGuidedStateMachine,
+    ProbingEcommerceStateMachine,
     StatefulTestResult,
     create_state_machine,
     run_stateful_test,
@@ -56,6 +58,11 @@ from invariantforge.operations import (
     check_preconditions,
     execute_operation,
 )
+from invariantforge.probes import (
+    ProbeGenerationError,
+    build_negative_probe_candidates,
+    validate_negative_probe,
+)
 from invariantforge.scenarios import (
     ScenarioConfig,
     buggy_timeout_payment_scenario,
@@ -93,6 +100,9 @@ __all__ = [
     "PaymentProcessor",
     "PaymentRecord",
     "PaymentStatus",
+    "ProbeGenerationError",
+    "ProbingCoverageGuidedStateMachine",
+    "ProbingEcommerceStateMachine",
     "ReleaseInventory",
     "Reservation",
     "ReservationStatus",
@@ -103,6 +113,7 @@ __all__ = [
     "StatefulTestResult",
     "SystemState",
     "buggy_timeout_payment_scenario",
+    "build_negative_probe_candidates",
     "build_state_machine_for_scenario",
     "check_all_invariants",
     "check_cancelled_orders_not_confirmed",
@@ -122,4 +133,5 @@ __all__ = [
     "run_scenario",
     "run_stateful_test",
     "summarize_run_coverage",
+    "validate_negative_probe",
 ]
