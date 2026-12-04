@@ -13,6 +13,9 @@ dependencies = [
     "pytest>=8.0",
 ]
 
+[project.scripts]
+invariantforge = "invariantforge.cli:main"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
