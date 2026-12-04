@@ -38,17 +38,23 @@ invariantforge/
 │   └── invariantforge/
 │       ├── __init__.py       # Public package exports
 │       ├── models.py         # Typed domain state (Inventory, Order, Reservation, PaymentRecord)
-│       ├── operations.py     # 6 typed operations, preconditions, buggy & idempotent payment processors
+│       ├── operations.py     # 6 typed operations, preconditions, strict deserializer, payment processors
 │       ├── invariants.py     # 5 standalone business invariant validation functions
-│       ├── engine.py         # InvariantEngine, FailureReport, ExplorationMetrics, and Hypothesis state machine
-│       └── scenarios.py      # Predefined buggy/idempotent scenarios and replay helpers
+│       ├── guidance.py       # Deterministic within-run coverage guidance helpers
+│       ├── probes.py         # Targeted negative-path probe candidate builder and validator
+│       ├── engine.py         # InvariantEngine, FailureReport, ExplorationMetrics, and Hypothesis state machines
+│       ├── scenarios.py      # Predefined buggy/idempotent scenarios and replay helpers
+│       └── artifacts.py      # Versioned JSON failure artifacts and replay helpers
 ├── tests/
 │   ├── __init__.py
 │   ├── test_invariants.py          # Unit tests for all 5 invariants
 │   ├── test_engine.py              # Operation semantics, engine halt/reporting, stateful tests
 │   ├── test_bug_detection.py       # Automated Hypothesis discovery of the double-charge bug & fix verification
 │   ├── test_sequence_generation.py # State-aware target selection, order accounting, and boundary quantities
-│   └── test_exploration_metrics.py # Passive exploration metrics, milestone counts, summary, and serialization
+│   ├── test_exploration_metrics.py # Passive exploration metrics, milestone counts, summary, and serialization
+│   ├── test_coverage_guidance.py   # Deterministic within-run coverage-guided operation selection
+│   ├── test_negative_probes.py     # Targeted negative-path probes and rejected-operation immutability
+│   └── test_artifacts.py           # Portable JSON failure artifacts, operation round-trip, and replay
 ├── docs/
 │   └── architecture.md
 ├── pyproject.toml
@@ -120,6 +126,55 @@ metrics_dict = result.metrics.to_dict()
 steps, execution rate, operations, outcomes, and milestones. `to_dict()` returns
 a JSON-serializable dictionary with sorted count mappings.
 
+## Portable Failure Artifacts
+
+When a stateful run detects an invariant violation, you can save the resulting
+`FailureReport` as a portable, versioned JSON artifact (`schema_version = "1.0"`),
+load it back into typed `Operation` objects with strict validation, and replay
+the exact sequence deterministically against an explicitly supplied
+`ScenarioConfig`.
+
+### Artifact JSON Schema (`schema_version: "1.0"`)
+
+- `schema_version` — Artifact format version string (`"1.0"`). Unsupported versions are rejected on load.
+- `scenario_name` — Recorded scenario name from the originating `FailureReport`.
+- `violated_invariant` — Primary violation metadata (`invariant_name`, `message`, `details`).
+- `all_violations` — List of all violations recorded at the failing step.
+- `operations` — Ordered list of serialized operations (`Operation.to_dict()`), strictly validated and reconstructed by `operation_from_dict()`.
+- `final_state` — Serialized `SystemState` snapshot at the moment of violation.
+
+`FailureReport.to_dict()` remains unchanged for backward compatibility.
+
+### Save, Load, and Replay Example
+
+```python
+from invariantforge import (
+    buggy_timeout_payment_scenario,
+    idempotent_payment_scenario,
+    load_failure_artifact,
+    replay_failure_artifact,
+    run_scenario,
+    save_failure_artifact,
+)
+
+buggy = buggy_timeout_payment_scenario()
+result = run_scenario(buggy)
+assert not result.passed and result.failure_report is not None
+
+save_failure_artifact(result.failure_report, "failure.json")
+artifact = load_failure_artifact("failure.json")
+
+# Replay requires an explicitly supplied ScenarioConfig (never inferred by name).
+repro = replay_failure_artifact(artifact, buggy)
+assert not repro.passed
+assert repro.failure is not None
+assert repro.failure.violated_invariant.invariant_name == artifact.violated_invariant
+
+# Verify the fix against the exact same saved sequence.
+fixed = replay_failure_artifact(artifact, idempotent_payment_scenario())
+assert fixed.passed
+```
+
 ## Setup
 
 Requires Python 3.11+.
@@ -146,6 +201,9 @@ pytest -v tests/test_engine.py
 pytest -v tests/test_bug_detection.py
 pytest -v tests/test_sequence_generation.py
 pytest -v tests/test_exploration_metrics.py
+pytest -v tests/test_coverage_guidance.py
+pytest -v tests/test_negative_probes.py
+pytest -v tests/test_artifacts.py
 ```
 
 ## Example: Inspecting a Bug Discovery Report Programmatically
