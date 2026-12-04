@@ -183,7 +183,62 @@ Requires Python 3.11+.
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
+pip install -e .
 ```
+
+Installing the package in editable mode (`pip install -e .`) registers the
+`invariantforge` console command defined in `pyproject.toml`.
+
+## Quick CLI Demo
+
+The `invariantforge` CLI can list built-in scenarios and replay a saved JSON
+failure artifact against different scenario configurations. Replay always
+requires an explicitly selected `--scenario` and does not infer configuration
+from the artifact.
+
+### List available scenarios
+
+```bash
+invariantforge scenarios
+```
+
+This lists the three built-in scenarios:
+
+- `buggy_timeout_payment`
+- `constrained_inventory`
+- `idempotent_payment`
+
+### Generate a reproducible double-charge failure artifact
+
+```bash
+python -c "from invariantforge.scenarios import buggy_timeout_payment_scenario, run_scenario; from invariantforge.artifacts import save_failure_artifact; result = run_scenario(buggy_timeout_payment_scenario(), derandomize=True); print('Passed:', result.passed); print('Failure found:', result.failure_report is not None); save_failure_artifact(result.failure_report, 'double_charge.json') if result.failure_report else None"
+```
+
+When the duplicate-charge bug is detected, this writes `double_charge.json` in
+the current directory.
+
+### Replay against the buggy scenario
+
+```bash
+invariantforge replay double_charge.json --scenario buggy_timeout_payment
+```
+
+This replays the saved operation sequence against the buggy payment processor
+and reproduces the `no_duplicate_order_charges` invariant failure (exit code
+`1`).
+
+### Replay the same artifact against the fixed scenario
+
+```bash
+invariantforge replay double_charge.json --scenario idempotent_payment
+```
+
+This replays the exact same saved operation sequence against the idempotent
+payment processor and passes (exit code `0`), demonstrating that idempotency
+keys prevent the duplicate charge.
+
+> Note: `double_charge.json` is a generated demo artifact and is not required to
+> run the test suite.
 
 ## Running the Tests
 
