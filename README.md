@@ -191,10 +191,11 @@ Installing the package in editable mode (`pip install -e .`) registers the
 
 ## Quick CLI Demo
 
-The `invariantforge` CLI can list built-in scenarios and replay a saved JSON
-failure artifact against different scenario configurations. Replay always
-requires an explicitly selected `--scenario` and does not infer configuration
-from the artifact.
+The `invariantforge` CLI can list built-in scenarios, run a scenario to check
+its invariants and exploration metrics, and replay a saved JSON failure
+artifact against different scenario configurations. Replay always requires an
+explicitly selected `--scenario` and does not infer configuration from the
+artifact.
 
 ### List available scenarios
 
@@ -208,14 +209,35 @@ This lists the three built-in scenarios:
 - `constrained_inventory`
 - `idempotent_payment`
 
-### Generate a reproducible double-charge failure artifact
+### Run a passing scenario
 
 ```bash
-python -c "from invariantforge.scenarios import buggy_timeout_payment_scenario, run_scenario; from invariantforge.artifacts import save_failure_artifact; result = run_scenario(buggy_timeout_payment_scenario(), derandomize=True); print('Passed:', result.passed); print('Failure found:', result.failure_report is not None); save_failure_artifact(result.failure_report, 'double_charge.json') if result.failure_report else None"
+invariantforge run idempotent_payment
 ```
 
-When the duplicate-charge bug is detected, this writes `double_charge.json` in
-the current directory.
+Runs the idempotent scenario, prints `Result: PASS` along with the exploration
+metrics summary, and exits with code `0`.
+
+### Run a buggy scenario and save a failure artifact
+
+```bash
+invariantforge run buggy_timeout_payment
+```
+
+Runs the buggy timeout scenario, prints `Result: FAIL` along with the violated
+invariant (`no_duplicate_order_charges`), failure details, and exploration
+metrics, and exits with code `1`.
+
+To save the failure as a portable JSON artifact automatically when a violation
+is detected:
+
+```bash
+invariantforge run buggy_timeout_payment --artifact double_charge.json
+```
+
+When the duplicate-charge bug is detected, this writes `double_charge.json` and
+prints the saved path. Passing runs never create an artifact file even if
+`--artifact` is provided.
 
 ### Replay against the buggy scenario
 
@@ -236,6 +258,25 @@ invariantforge replay double_charge.json --scenario idempotent_payment
 This replays the exact same saved operation sequence against the idempotent
 payment processor and passes (exit code `0`), demonstrating that idempotency
 keys prevent the duplicate charge.
+
+### Machine-readable JSON output
+
+```bash
+invariantforge run idempotent_payment --json
+```
+
+With `--json`, `invariantforge run` emits valid JSON only to `stdout`
+containing the scenario name, pass/fail status (`passed` and `status`), failure
+information (`failure`, or `null` when passing), exploration `metrics`, and
+`artifact_path` when an artifact was written. Errors and diagnostics are sent
+to `stderr`.
+
+### CLI exit codes
+
+- `0`: Scenario run or replay passed, or `scenarios` succeeded.
+- `1`: Scenario run or replay detected an invariant failure.
+- `2`: Unknown scenario, invalid arguments, unreadable/unwritable artifact,
+  malformed JSON, or unexpected runtime error.
 
 > Note: `double_charge.json` is a generated demo artifact and is not required to
 > run the test suite.

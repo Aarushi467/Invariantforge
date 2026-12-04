@@ -1,4 +1,4 @@
-"""Focused tests for the ``invariantforge`` replay CLI."""
+"""Focused tests for the ``invariantforge`` CLI."""
 
 from __future__ import annotations
 
@@ -10,7 +10,11 @@ from pathlib import Path
 import pytest
 
 import invariantforge.cli as cli_module
-from invariantforge.artifacts import save_failure_artifact
+from invariantforge.artifacts import (
+    load_failure_artifact,
+    replay_failure_artifact,
+    save_failure_artifact,
+)
 from invariantforge.cli import main
 from invariantforge.scenarios import (
     buggy_timeout_payment_scenario,
@@ -218,3 +222,185 @@ def test_cli_replay_unexpected_runtime_error_returns_two(
     assert exit_code == 2
     assert captured.out == ""
     assert "simulated replay crash" in captured.err
+
+
+def test_cli_run_passing_scenario_returns_zero(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    exit_code = main(["run", "idempotent_payment"])
+    captured = capsys.readouterr()
+
+    assert exit_code == 0
+    assert captured.err == ""
+    assert "Scenario: idempotent_payment" in captured.out
+    assert "Result: PASS" in captured.out
+    assert "Exploration Metrics Summary" in captured.out
+
+
+def test_cli_run_failing_scenario_returns_one_and_prints_failure_details(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    exit_code = main(["run", "buggy_timeout_payment"])
+    captured = capsys.readouterr()
+
+    assert exit_code == 1
+    assert captured.err == ""
+    assert "Scenario: buggy_timeout_payment" in captured.out
+    assert "Result: FAIL" in captured.out
+    assert "Violated invariant: no_duplicate_order_charges" in captured.out
+    assert "Failure message:" in captured.out
+    assert "Exploration Metrics Summary" in captured.out
+
+
+def test_cli_run_unknown_scenario_returns_two(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    exit_code = main(["run", "does_not_exist"])
+    captured = capsys.readouterr()
+
+    assert exit_code == 2
+    assert captured.out == ""
+    assert "does_not_exist" in captured.err
+    assert "buggy_timeout_payment" in captured.err
+
+
+def test_cli_run_failure_with_artifact_creates_replayable_artifact(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    artifact_path = tmp_path / "artifacts" / "double_charge.json"
+
+    exit_code = main(
+        ["run", "buggy_timeout_payment", "--artifact", str(artifact_path)]
+    )
+    captured = capsys.readouterr()
+
+    assert exit_code == 1
+    assert captured.err == ""
+    assert artifact_path.exists()
+    assert f"Saved artifact: {artifact_path}" in captured.out
+
+    loaded = load_failure_artifact(artifact_path)
+    assert loaded.scenario_name == "buggy_timeout_payment"
+    assert loaded.violated_invariant == "no_duplicate_order_charges"
+    assert len(loaded.operations) > 0
+
+    buggy_replay = replay_failure_artifact(loaded, buggy_timeout_payment_scenario())
+    assert buggy_replay.passed is False
+    assert buggy_replay.failure is not None
+    assert (
+        buggy_replay.failure.violated_invariant.invariant_name
+        == "no_duplicate_order_charges"
+    )
+
+    fixed_replay = replay_failure_artifact(loaded, idempotent_payment_scenario())
+    assert fixed_replay.passed is True
+
+    # Also confirm the saved artifact works directly with `invariantforge replay`.
+    assert (
+        main(["replay", str(artifact_path), "--scenario", "buggy_timeout_payment"])
+        == 1
+    )
+    capsys.readouterr()
+    assert (
+        main(["replay", str(artifact_path), "--scenario", "idempotent_payment"])
+        == 0
+    )
+    capsys.readouterr()
+
+
+def test_cli_run_passing_scenario_does_not_create_artifact(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    artifact_path = tmp_path / "should_not_exist.json"
+
+    exit_code = main(
+        ["run", "idempotent_payment", "--artifact", str(artifact_path)]
+    )
+    captured = capsys.readouterr()
+
+    assert exit_code == 0
+    assert captured.err == ""
+    assert not artifact_path.exists()
+    assert "Saved artifact:" not in captured.out
+
+
+def test_cli_run_json_output_passing_and_failing(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pass_exit = main(["run", "idempotent_payment", "--json"])
+    pass_captured = capsys.readouterr()
+
+    assert pass_exit == 0
+    assert pass_captured.err == ""
+    pass_payload = json.loads(pass_captured.out)
+    assert pass_payload["scenario"] == "idempotent_payment"
+    assert pass_payload["passed"] is True
+    assert pass_payload["status"] == "PASS"
+    assert pass_payload["failure"] is None
+    assert isinstance(pass_payload["metrics"], dict)
+    assert pass_payload["metrics"]["runs"] > 0
+    assert pass_payload["metrics"]["total_steps"] > 0
+    assert "artifact_path" not in pass_payload
+
+    artifact_path = tmp_path / "buggy_json_artifact.json"
+    fail_exit = main(
+        [
+            "run",
+            "buggy_timeout_payment",
+            "--artifact",
+            str(artifact_path),
+            "--json",
+        ]
+    )
+    fail_captured = capsys.readouterr()
+
+    assert fail_exit == 1
+    assert fail_captured.err == ""
+    assert artifact_path.exists()
+    fail_payload = json.loads(fail_captured.out)
+    assert fail_payload["scenario"] == "buggy_timeout_payment"
+    assert fail_payload["passed"] is False
+    assert fail_payload["status"] == "FAIL"
+    assert isinstance(fail_payload["failure"], dict)
+    assert (
+        fail_payload["failure"]["violated_invariant"]["invariant_name"]
+        == "no_duplicate_order_charges"
+    )
+    assert isinstance(fail_payload["metrics"], dict)
+    assert fail_payload["metrics"]["runs"] > 0
+    assert fail_payload["artifact_path"] == str(artifact_path)
+
+
+def test_cli_run_unexpected_runtime_error_returns_two(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def _boom(*args: object, **kwargs: object) -> object:
+        raise RuntimeError("simulated run crash")
+
+    monkeypatch.setattr(cli_module, "run_scenario", _boom)
+
+    exit_code = main(["run", "idempotent_payment"])
+    captured = capsys.readouterr()
+
+    assert exit_code == 2
+    assert captured.out == ""
+    assert "simulated run crash" in captured.err
+
+
+def test_cli_run_artifact_save_error_returns_two(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Passing an existing directory path as --artifact triggers an OSError on write.
+    exit_code = main(
+        ["run", "buggy_timeout_payment", "--artifact", str(tmp_path)]
+    )
+    captured = capsys.readouterr()
+
+    assert exit_code == 2
+    assert captured.out == ""
+    assert "Failed to save failure artifact" in captured.err
