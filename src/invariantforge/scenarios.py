@@ -11,6 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from invariantforge.engine import (
+    CoverageGuidedStateMachine,
     EcommerceStateMachine,
     ExecutionReport,
     InvariantEngine,
@@ -112,9 +113,11 @@ def create_engine_for_scenario(scenario: ScenarioConfig) -> InvariantEngine:
 
 def build_state_machine_for_scenario(
     scenario: ScenarioConfig,
-) -> type[EcommerceStateMachine]:
+    *,
+    coverage_guided: bool = False,
+) -> type[EcommerceStateMachine | CoverageGuidedStateMachine]:
     """Create a Hypothesis ``RuleBasedStateMachine`` subclass for ``scenario``."""
-    return create_state_machine(
+    return create_state_machine(  # type: ignore[return-value]
         scenario_name=scenario.name,
         initial_inventory=scenario.initial_inventory,
         payment_processor_factory=scenario.payment_processor_factory,
@@ -122,6 +125,7 @@ def build_state_machine_for_scenario(
         allow_timeouts=scenario.allow_timeouts,
         allow_failures=scenario.allow_failures,
         max_orders=scenario.max_orders,
+        coverage_guided=coverage_guided,
     )
 
 
@@ -132,15 +136,20 @@ def run_scenario(
     stateful_step_count: int = 25,
     derandomize: bool = False,
     raise_on_violation: bool = False,
+    coverage_guided: bool = False,
 ) -> StatefulTestResult:
     """Run Hypothesis stateful exploration for ``scenario``."""
-    state_machine_cls = build_state_machine_for_scenario(scenario)
+    state_machine_cls = build_state_machine_for_scenario(
+        scenario,
+        coverage_guided=coverage_guided,
+    )
     return run_stateful_test(
         state_machine_cls,
         max_examples=max_examples,
         stateful_step_count=stateful_step_count,
         derandomize=derandomize,
         raise_on_violation=raise_on_violation,
+        coverage_guided=coverage_guided,
     )
 
 
