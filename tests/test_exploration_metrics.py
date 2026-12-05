@@ -286,6 +286,7 @@ def test_metrics_to_dict_returns_ordinary_json_serializable_values() -> None:
         unique_states=4,
         unique_transitions=3,
         state_changing_steps=3,
+        unique_transitions_by_operation={"ReserveInventory": 2, "ChargePayment": 1},
     )
 
     as_dict = metrics.to_dict()
@@ -293,9 +294,14 @@ def test_metrics_to_dict_returns_ordinary_json_serializable_values() -> None:
     assert type(as_dict["operation_counts"]) is dict
     assert type(as_dict["outcome_counts"]) is dict
     assert type(as_dict["milestone_counts"]) is dict
+    assert type(as_dict["unique_transitions_by_operation"]) is dict
     assert list(as_dict["milestone_counts"].keys()) == [
         "ambiguous_timeouts",
         "orders_confirmed",
+    ]
+    assert list(as_dict["unique_transitions_by_operation"].keys()) == [
+        "ChargePayment",
+        "ReserveInventory",
     ]
     assert as_dict == {
         "runs": 2,
@@ -307,6 +313,10 @@ def test_metrics_to_dict_returns_ordinary_json_serializable_values() -> None:
         "unique_states": 4,
         "unique_transitions": 3,
         "state_changing_steps": 3,
+        "unique_transitions_by_operation": {
+            "ChargePayment": 1,
+            "ReserveInventory": 2,
+        },
         "operation_counts": {
             "ChargePayment": 2,
             "ReserveInventory": 2,
@@ -477,6 +487,8 @@ def test_format_summary_for_empty_and_populated_metrics() -> None:
             "  Steps: 0 total (0 executed, 0 precondition failed, 0 other rejected)",
             "  Execution rate: 0.0%",
             "  State coverage: 0 unique states, 0 unique transitions, 0 state-changing steps",
+            "  Unique transitions by operation:",
+            "    (none)",
             "  Operations:",
             "    (none)",
             "  Outcomes:",
@@ -501,6 +513,7 @@ def test_format_summary_for_empty_and_populated_metrics() -> None:
         unique_states=5,
         unique_transitions=3,
         state_changing_steps=3,
+        unique_transitions_by_operation={"ReserveInventory": 2, "ConfirmOrder": 1},
     )
     assert populated.format_summary() == "\n".join(
         [
@@ -509,6 +522,9 @@ def test_format_summary_for_empty_and_populated_metrics() -> None:
             "  Steps: 4 total (3 executed, 1 precondition failed, 0 other rejected)",
             "  Execution rate: 75.0%",
             "  State coverage: 5 unique states, 3 unique transitions, 3 state-changing steps",
+            "  Unique transitions by operation:",
+            "    ConfirmOrder: 1",
+            "    ReserveInventory: 2",
             "  Operations:",
             "    ConfirmOrder: 2",
             "    ReserveInventory: 2",
@@ -552,17 +568,29 @@ def test_stateful_run_populates_milestone_counts_schema_and_summary() -> None:
         <= result.metrics.state_changing_steps
         <= result.metrics.executed_steps
     )
+    assert (
+        sum(result.metrics.unique_transitions_by_operation.values())
+        == result.metrics.unique_transitions
+    )
+    assert list(result.metrics.unique_transitions_by_operation.keys()) == sorted(
+        result.metrics.unique_transitions_by_operation.keys()
+    )
 
     serialized = result.metrics.to_dict()
     assert list(serialized["milestone_counts"].keys()) == expected_keys
     assert serialized["unique_states"] == result.metrics.unique_states
     assert serialized["unique_transitions"] == result.metrics.unique_transitions
     assert serialized["state_changing_steps"] == result.metrics.state_changing_steps
+    assert (
+        serialized["unique_transitions_by_operation"]
+        == result.metrics.unique_transitions_by_operation
+    )
     assert json.loads(json.dumps(serialized)) == serialized
 
     summary = result.metrics.format_summary()
     assert "Exploration Metrics Summary" in summary
     assert "State coverage:" in summary
+    assert "Unique transitions by operation:" in summary
     assert "Milestones:" in summary
     for key in expected_keys:
         assert f"    {key}: " in summary
@@ -831,3 +859,132 @@ def test_rejected_and_no_mutation_operations_do_not_count_as_transitions() -> No
         <= probed_result.metrics.executed_steps
         < probed_result.metrics.total_steps
     )
+
+
+def test_unique_transitions_by_operation_empty_coverage_produces_empty_mapping() -> None:
+    empty_metrics = ExplorationMetrics()
+    assert empty_metrics.unique_transitions_by_operation == {}
+    assert empty_metrics.to_dict()["unique_transitions_by_operation"] == {}
+
+    empty_acc_metrics = _MetricsAccumulator().build()
+    assert empty_acc_metrics.unique_transitions_by_operation == {}
+
+    # Engine with initial state observed but zero state-changing transitions.
+    engine = InvariantEngine(
+        initial_state=SystemState(inventory={"SKU-1": 3}),
+        payment_processor=IdempotentPaymentProcessor(),
+        track_transitions=True,
+    )
+    acc = _MetricsAccumulator()
+    acc.record_history(
+        engine.history,
+        observed_states=engine.observed_states,
+        observed_transitions=engine.observed_transitions,
+    )
+    zero_transition_metrics = acc.build()
+    assert zero_transition_metrics.unique_states == 1
+    assert zero_transition_metrics.unique_transitions == 0
+    assert zero_transition_metrics.unique_transitions_by_operation == {}
+    assert "  Unique transitions by operation:\n    (none)" in (
+        zero_transition_metrics.format_summary()
+    )
+
+
+def test_unique_transitions_by_operation_groups_deduplicates_and_separates_distinct_transitions() -> None:
+    acc = _MetricsAccumulator()
+
+    # Runs 1 & 2 execute the exact same 3-step sequence: each transition must be
+    # deduplicated across runs even though operation_counts records 2 executions each.
+    for _ in range(2):
+        engine = InvariantEngine(
+            initial_state=SystemState(inventory={"SKU-1": 5}),
+            payment_processor=IdempotentPaymentProcessor(),
+            track_transitions=True,
+        )
+        engine.execute(
+            ReserveInventory(order_id="ORD-1", sku="SKU-1", quantity=1, unit_price_cents=1000)
+        )
+        engine.execute(ChargePayment(order_id="ORD-1", idempotency_key="key-1"))
+        engine.execute(ConfirmOrder(order_id="ORD-1"))
+        acc.record_history(
+            engine.history,
+            observed_states=engine.observed_states,
+            observed_transitions=engine.observed_transitions,
+        )
+
+    # Run 3 performs a DIFFERENT ReserveInventory transition (quantity=2 -> distinct
+    # after-state) followed by CancelOrder, plus a rejected ConfirmOrder that must
+    # not be counted.
+    engine_three = InvariantEngine(
+        initial_state=SystemState(inventory={"SKU-1": 5}),
+        payment_processor=IdempotentPaymentProcessor(),
+        track_transitions=True,
+    )
+    engine_three.execute(
+        ReserveInventory(order_id="ORD-1", sku="SKU-1", quantity=2, unit_price_cents=1000)
+    )
+    engine_three.execute(CancelOrder(order_id="ORD-1"))
+    engine_three.execute(ConfirmOrder(order_id="ORD-1"))  # Rejected precondition
+    acc.record_history(
+        engine_three.history,
+        observed_states=engine_three.observed_states,
+        observed_transitions=engine_three.observed_transitions,
+    )
+
+    metrics = acc.build()
+    assert metrics.runs == 3
+    assert metrics.total_steps == 9
+    assert metrics.executed_steps == 8
+    assert metrics.precondition_failed_steps == 1
+    assert metrics.state_changing_steps == 8
+    assert metrics.unique_transitions == 5
+    assert metrics.operation_counts == {
+        "CancelOrder": 1,
+        "ChargePayment": 2,
+        "ConfirmOrder": 3,
+        "ReserveInventory": 3,
+    }
+    assert metrics.unique_transitions_by_operation == {
+        "CancelOrder": 1,
+        "ChargePayment": 1,
+        "ConfirmOrder": 1,
+        "ReserveInventory": 2,
+    }
+    assert list(metrics.unique_transitions_by_operation.keys()) == [
+        "CancelOrder",
+        "ChargePayment",
+        "ConfirmOrder",
+        "ReserveInventory",
+    ]
+    assert (
+        sum(metrics.unique_transitions_by_operation.values())
+        == metrics.unique_transitions
+    )
+
+    # Deterministic JSON and text summary output.
+    serialized = metrics.to_dict()
+    assert list(serialized["unique_transitions_by_operation"].keys()) == [
+        "CancelOrder",
+        "ChargePayment",
+        "ConfirmOrder",
+        "ReserveInventory",
+    ]
+    assert serialized["unique_transitions_by_operation"] == {
+        "CancelOrder": 1,
+        "ChargePayment": 1,
+        "ConfirmOrder": 1,
+        "ReserveInventory": 2,
+    }
+    assert json.loads(json.dumps(serialized)) == serialized
+
+    summary = metrics.format_summary()
+    expected_block = "\n".join(
+        [
+            "  Unique transitions by operation:",
+            "    CancelOrder: 1",
+            "    ChargePayment: 1",
+            "    ConfirmOrder: 1",
+            "    ReserveInventory: 2",
+        ]
+    )
+    assert expected_block in summary
