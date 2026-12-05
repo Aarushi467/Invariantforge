@@ -451,8 +451,8 @@ def test_cli_run_same_seed_and_examples_reproduces_identical_failing_sequence(
     payload_one = json.loads(captured_one.out)
     payload_two = json.loads(captured_two.out)
 
-    assert payload_one["settings"] == {"examples": 60, "seed": 42}
-    assert payload_two["settings"] == {"examples": 60, "seed": 42}
+    assert payload_one["settings"] == {"examples": 60, "seed": 42, "steps": 25}
+    assert payload_two["settings"] == {"examples": 60, "seed": 42, "steps": 25}
     assert payload_one["failure"] == payload_two["failure"]
     assert payload_one["failure"]["violated_invariant"]["invariant_name"] == (
         "no_duplicate_order_charges"
@@ -506,9 +506,12 @@ def test_cli_run_omitted_seed_generates_and_reports_reproducible_seed(
     assert human_exit == 1
     assert human_captured.err == ""
     assert randbits_calls == [64]
-    assert forwarded_calls == [{"max_examples": 60, "seed": fixed_seed}]
+    assert forwarded_calls == [
+        {"max_examples": 60, "stateful_step_count": 25, "seed": fixed_seed}
+    ]
     assert f"Seed: {fixed_seed}" in human_captured.out
     assert "Examples: 60" in human_captured.out
+    assert "Steps: 25" in human_captured.out
 
     # JSON output generates one 64-bit seed, passes it to run_scenario(), reports it
     # in settings, and rerunning with that explicit seed reproduces the full failure.
@@ -520,10 +523,16 @@ def test_cli_run_omitted_seed_generates_and_reports_reproducible_seed(
     assert initial_exit == 1
     assert initial_captured.err == ""
     assert randbits_calls == [64]
-    assert forwarded_calls == [{"max_examples": 60, "seed": fixed_seed}]
+    assert forwarded_calls == [
+        {"max_examples": 60, "stateful_step_count": 25, "seed": fixed_seed}
+    ]
 
     initial_payload = json.loads(initial_captured.out)
-    assert initial_payload["settings"] == {"examples": 60, "seed": fixed_seed}
+    assert initial_payload["settings"] == {
+        "examples": 60,
+        "seed": fixed_seed,
+        "steps": 25,
+    }
 
     randbits_calls.clear()
     forwarded_calls.clear()
@@ -543,10 +552,16 @@ def test_cli_run_omitted_seed_generates_and_reports_reproducible_seed(
     assert rerun_exit == 1
     assert rerun_captured.err == ""
     assert randbits_calls == []
-    assert forwarded_calls == [{"max_examples": 60, "seed": fixed_seed}]
+    assert forwarded_calls == [
+        {"max_examples": 60, "stateful_step_count": 25, "seed": fixed_seed}
+    ]
 
     rerun_payload = json.loads(rerun_captured.out)
-    assert rerun_payload["settings"] == {"examples": 60, "seed": fixed_seed}
+    assert rerun_payload["settings"] == {
+        "examples": 60,
+        "seed": fixed_seed,
+        "steps": 25,
+    }
     assert rerun_payload["failure"] == initial_payload["failure"]
 
 
@@ -570,24 +585,135 @@ def test_cli_run_examples_and_seed_are_forwarded_to_run_scenario(
 
     assert exit_code == 0
     assert captured.err == ""
-    assert recorded_kwargs == {"max_examples": 5, "seed": 12345}
+    assert recorded_kwargs == {
+        "max_examples": 5,
+        "stateful_step_count": 25,
+        "seed": 12345,
+    }
 
     payload = json.loads(captured.out)
     assert payload["passed"] is True
-    assert payload["settings"] == {"examples": 5, "seed": 12345}
+    assert payload["settings"] == {"examples": 5, "seed": 12345, "steps": 25}
+
+
+def test_cli_run_explicit_steps_forwarded_and_reported_in_text_and_json(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    forwarded_calls: list[dict[str, object]] = []
+    real_run_scenario = cli_module.run_scenario
+
+    def _spy(scenario: object, **kwargs: object) -> object:
+        forwarded_calls.append(dict(kwargs))
+        return real_run_scenario(scenario, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cli_module, "run_scenario", _spy)
+
+    text_exit = main(
+        [
+            "run",
+            "idempotent_payment",
+            "--seed",
+            "42",
+            "--examples",
+            "5",
+            "--steps",
+            "12",
+        ]
+    )
+    text_captured = capsys.readouterr()
+
+    assert text_exit == 0
+    assert text_captured.err == ""
+    assert forwarded_calls == [
+        {"max_examples": 5, "stateful_step_count": 12, "seed": 42}
+    ]
+    assert "Seed: 42" in text_captured.out
+    assert "Examples: 5" in text_captured.out
+    assert "Steps: 12" in text_captured.out
+    assert "Result: PASS" in text_captured.out
+
+    forwarded_calls.clear()
+
+    json_exit = main(
+        [
+            "run",
+            "idempotent_payment",
+            "--seed",
+            "42",
+            "--examples",
+            "5",
+            "--steps",
+            "12",
+            "--json",
+        ]
+    )
+    json_captured = capsys.readouterr()
+
+    assert json_exit == 0
+    assert json_captured.err == ""
+    assert forwarded_calls == [
+        {"max_examples": 5, "stateful_step_count": 12, "seed": 42}
+    ]
+    payload = json.loads(json_captured.out)
+    assert payload["passed"] is True
+    assert payload["settings"] == {"examples": 5, "seed": 42, "steps": 12}
+
+
+def test_cli_run_omitted_steps_defaults_to_25(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    forwarded_calls: list[dict[str, object]] = []
+    real_run_scenario = cli_module.run_scenario
+
+    def _spy(scenario: object, **kwargs: object) -> object:
+        forwarded_calls.append(dict(kwargs))
+        return real_run_scenario(scenario, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cli_module, "run_scenario", _spy)
+
+    text_exit = main(
+        ["run", "idempotent_payment", "--seed", "42", "--examples", "5"]
+    )
+    text_captured = capsys.readouterr()
+    assert text_exit == 0
+    assert text_captured.err == ""
+    assert forwarded_calls == [
+        {"max_examples": 5, "stateful_step_count": 25, "seed": 42}
+    ]
+    assert "Steps: 25" in text_captured.out
+
+    forwarded_calls.clear()
+
+    json_exit = main(
+        ["run", "idempotent_payment", "--seed", "42", "--examples", "5", "--json"]
+    )
+    json_captured = capsys.readouterr()
+    assert json_exit == 0
+    assert json_captured.err == ""
+    assert forwarded_calls == [
+        {"max_examples": 5, "stateful_step_count": 25, "seed": 42}
+    ]
+    payload = json.loads(json_captured.out)
+    assert payload["settings"] == {"examples": 5, "seed": 42, "steps": 25}
 
 
 @pytest.mark.parametrize(
-    "bad_args",
+    ("bad_args", "expected_err_substring"),
     [
-        ["run", "idempotent_payment", "--examples", "0"],
-        ["run", "idempotent_payment", "--examples", "-1"],
-        ["run", "idempotent_payment", "--examples", "abc"],
-        ["run", "idempotent_payment", "--seed", "not-an-int"],
+        (["run", "idempotent_payment", "--examples", "0"], "--examples"),
+        (["run", "idempotent_payment", "--examples", "-1"], "--examples"),
+        (["run", "idempotent_payment", "--examples", "abc"], "--examples"),
+        (["run", "idempotent_payment", "--steps", "0"], "--steps"),
+        (["run", "idempotent_payment", "--steps", "-1"], "--steps"),
+        (["run", "idempotent_payment", "--steps", "abc"], "--steps"),
+        (["run", "idempotent_payment", "--seed", "not-an-int"], "--seed"),
     ],
 )
-def test_cli_run_invalid_seed_or_examples_returns_two(
+def test_cli_run_invalid_seed_examples_or_steps_returns_two(
     bad_args: list[str],
+    expected_err_substring: str,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     exit_code = main(bad_args)
@@ -595,4 +721,4 @@ def test_cli_run_invalid_seed_or_examples_returns_two(
 
     assert exit_code == 2
     assert captured.out == ""
-    assert captured.err != ""
+    assert expected_err_substring in captured.err
