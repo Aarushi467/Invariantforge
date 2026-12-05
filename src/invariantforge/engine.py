@@ -159,14 +159,24 @@ _TRACKED_MILESTONES: tuple[str, ...] = (
 
 
 @dataclass(frozen=True)
-class ExplorationMetrics:
-    """Passive operation and milestone metrics aggregated across a Hypothesis run.
+class StateTransition:
+    """Recorded state-changing transition observed by ``InvariantEngine``."""
 
-    All activity and milestone counts aggregate across **every** state-machine
-    instance whose ``teardown()`` was observed during the Hypothesis run,
-    including exploration examples, shrinking attempts, and counterexample
-    replay instances. ``runs`` counts observed state-machine instances and does
-    **not** represent unique test cases or successful examples.
+    operation_name: str
+    before_state: tuple[Any, ...]
+    after_state: tuple[Any, ...]
+
+
+@dataclass(frozen=True)
+class ExplorationMetrics:
+    """Passive operation, milestone, and state-transition metrics across a run.
+
+    All activity, milestone, and state-transition counts aggregate across
+    **every** state-machine instance whose ``teardown()`` was observed during
+    the Hypothesis run, including exploration examples, shrinking attempts, and
+    counterexample replay instances. ``runs`` counts observed state-machine
+    instances and does **not** represent unique test cases or successful
+    examples.
     """
 
     runs: int = 0
@@ -177,6 +187,9 @@ class ExplorationMetrics:
     operation_counts: dict[str, int] = field(default_factory=dict)
     outcome_counts: dict[str, int] = field(default_factory=dict)
     milestone_counts: dict[str, int] = field(default_factory=dict)
+    unique_states: int = 0
+    unique_transitions: int = 0
+    state_changing_steps: int = 0
 
     @property
     def execution_rate(self) -> float:
@@ -194,6 +207,9 @@ class ExplorationMetrics:
             "precondition_failed_steps": self.precondition_failed_steps,
             "other_rejected_steps": self.other_rejected_steps,
             "execution_rate": self.execution_rate,
+            "unique_states": self.unique_states,
+            "unique_transitions": self.unique_transitions,
+            "state_changing_steps": self.state_changing_steps,
             "operation_counts": dict(sorted(self.operation_counts.items())),
             "outcome_counts": dict(sorted(self.outcome_counts.items())),
             "milestone_counts": dict(sorted(self.milestone_counts.items())),
@@ -211,6 +227,11 @@ class ExplorationMetrics:
                 f"{self.other_rejected_steps} other rejected)"
             ),
             f"  Execution rate: {self.execution_rate:.1%}",
+            (
+                f"  State coverage: {self.unique_states} unique states, "
+                f"{self.unique_transitions} unique transitions, "
+                f"{self.state_changing_steps} state-changing steps"
+            ),
             "  Operations:",
         ]
         if self.operation_counts:
@@ -250,9 +271,28 @@ class _MetricsAccumulator:
         self._milestone_counts: dict[str, int] = {
             name: 0 for name in _TRACKED_MILESTONES
         }
+        self._unique_states: set[tuple[Any, ...]] = set()
+        self._unique_transitions: set[StateTransition] = set()
+        self._state_changing_steps: int = 0
 
-    def record_history(self, history: Sequence[OperationHistoryEntry]) -> None:
-        """Record all entries from one completed state-machine instance."""
+    def record_transitions(
+        self,
+        observed_states: Iterable[tuple[Any, ...]],
+        observed_transitions: Sequence[StateTransition],
+    ) -> None:
+        """Aggregate observed state fingerprints and transitions from one instance."""
+        self._unique_states.update(observed_states)
+        self._unique_transitions.update(observed_transitions)
+        self._state_changing_steps += len(observed_transitions)
+
+    def record_history(
+        self,
+        history: Sequence[OperationHistoryEntry],
+        *,
+        observed_states: Iterable[tuple[Any, ...]] = (),
+        observed_transitions: Sequence[StateTransition] = (),
+    ) -> None:
+        """Record all entries and transition coverage from one state-machine instance."""
         self._runs += 1
         confirmed_order_ids: set[str] = set()
 
@@ -286,6 +326,9 @@ class _MetricsAccumulator:
             elif entry.result.outcome == OperationOutcome.IDEMPOTENT_REPLAY:
                 self._milestone_counts["idempotent_replays"] += 1
 
+        if observed_states or observed_transitions:
+            self.record_transitions(observed_states, observed_transitions)
+
     def build(self) -> ExplorationMetrics:
         """Return an immutable ``ExplorationMetrics`` snapshot."""
         return ExplorationMetrics(
@@ -297,6 +340,9 @@ class _MetricsAccumulator:
             operation_counts=dict(sorted(self._operation_counts.items())),
             outcome_counts=dict(sorted(self._outcome_counts.items())),
             milestone_counts=dict(sorted(self._milestone_counts.items())),
+            unique_states=len(self._unique_states),
+            unique_transitions=len(self._unique_transitions),
+            state_changing_steps=self._state_changing_steps,
         )
 
 
@@ -388,6 +434,7 @@ class InvariantEngine:
         *,
         invariants: Sequence[InvariantCheck] = DEFAULT_INVARIANTS,
         scenario_name: str = "default",
+        track_transitions: bool = False,
     ) -> None:
         self.state: SystemState = initial_state.snapshot()
         self.payment_processor: PaymentProcessor = (
@@ -397,7 +444,12 @@ class InvariantEngine:
         )
         self.invariants: tuple[InvariantCheck, ...] = tuple(invariants)
         self.scenario_name: str = scenario_name
+        self.track_transitions: bool = track_transitions
         self.history: list[OperationHistoryEntry] = []
+        self.observed_states: set[tuple[Any, ...]] = (
+            {_state_fingerprint(self.state)} if track_transitions else set()
+        )
+        self.observed_transitions: list[StateTransition] = []
         self.failure_report: FailureReport | None = None
 
     @property
@@ -421,7 +473,8 @@ class InvariantEngine:
         whether rejected by ``check_preconditions`` or by a ``PaymentProcessor``,
         leaves ``self.state`` completely unchanged. Uses a lightweight immutable
         fingerprint instead of ``copy.deepcopy`` and skips fingerprinting on
-        non-payment operations whose preconditions pass.
+        non-payment operations whose preconditions pass when transition tracking
+        is disabled.
 
         Raises ``RuntimeError`` if called after the engine has already stopped
         due to an earlier invariant violation.
@@ -436,7 +489,9 @@ class InvariantEngine:
             operation, (ChargePayment, RetryPayment)
         ) or check_preconditions(self.state, operation) is not None
         fingerprint_before = (
-            _state_fingerprint(self.state) if may_reject else None
+            _state_fingerprint(self.state)
+            if (self.track_transitions or may_reject)
+            else None
         )
 
         result = execute_operation(self.state, operation, self.payment_processor)
@@ -447,11 +502,38 @@ class InvariantEngine:
         )
         self.history.append(entry)
 
+        fingerprint_after = (
+            _state_fingerprint(self.state)
+            if (
+                self.track_transitions
+                or (not result.executed and fingerprint_before is not None)
+            )
+            else None
+        )
+
+        if (
+            self.track_transitions
+            and result.executed
+            and fingerprint_before is not None
+            and fingerprint_after is not None
+            and fingerprint_after != fingerprint_before
+        ):
+            self.observed_states.add(fingerprint_before)
+            self.observed_states.add(fingerprint_after)
+            self.observed_transitions.append(
+                StateTransition(
+                    operation_name=type(operation).__name__,
+                    before_state=fingerprint_before,
+                    after_state=fingerprint_after,
+                )
+            )
+
         violations = self.check_invariants()
         if (
             not result.executed
             and fingerprint_before is not None
-            and _state_fingerprint(self.state) != fingerprint_before
+            and fingerprint_after is not None
+            and fingerprint_after != fingerprint_before
         ):
             violations.insert(
                 0,
@@ -520,6 +602,7 @@ class _BaseEcommerceStateMachine(RuleBasedStateMachine):
     allow_timeouts: bool = True
     allow_failures: bool = True
     max_orders: int = 8
+    _metrics_accumulator: _MetricsAccumulator | None = None
 
     def __init__(self) -> None:
         super().__init__()
@@ -533,7 +616,18 @@ class _BaseEcommerceStateMachine(RuleBasedStateMachine):
             payment_processor=self.payment_processor_factory(),
             invariants=self.invariant_checks,
             scenario_name=self.scenario_name,
+            track_transitions=True,
         )
+
+    def teardown(self) -> None:
+        try:
+            if self._metrics_accumulator is not None:
+                self._metrics_accumulator.record_transitions(
+                    self.engine.observed_states,
+                    self.engine.observed_transitions,
+                )
+        finally:
+            super().teardown()
 
     def _has_active_reservation(self, order: Order) -> bool:
         if order.reservation_id is None:
@@ -1181,6 +1275,7 @@ def run_stateful_test(
                 super().teardown()
 
     MetricsCollectingStateMachine.__name__ = effective_cls.__name__
+    MetricsCollectingStateMachine._metrics_accumulator = accumulator
     machine_to_run: type[_BaseEcommerceStateMachine] = MetricsCollectingStateMachine
     if seed is not None:
         machine_to_run = hypothesis_seed(seed)(MetricsCollectingStateMachine)
