@@ -190,6 +190,7 @@ class ExplorationMetrics:
     unique_states: int = 0
     unique_transitions: int = 0
     state_changing_steps: int = 0
+    unique_transitions_by_operation: dict[str, int] = field(default_factory=dict)
 
     @property
     def execution_rate(self) -> float:
@@ -210,6 +211,9 @@ class ExplorationMetrics:
             "unique_states": self.unique_states,
             "unique_transitions": self.unique_transitions,
             "state_changing_steps": self.state_changing_steps,
+            "unique_transitions_by_operation": dict(
+                sorted(self.unique_transitions_by_operation.items())
+            ),
             "operation_counts": dict(sorted(self.operation_counts.items())),
             "outcome_counts": dict(sorted(self.outcome_counts.items())),
             "milestone_counts": dict(sorted(self.milestone_counts.items())),
@@ -232,8 +236,15 @@ class ExplorationMetrics:
                 f"{self.unique_transitions} unique transitions, "
                 f"{self.state_changing_steps} state-changing steps"
             ),
-            "  Operations:",
+            "  Unique transitions by operation:",
         ]
+        if self.unique_transitions_by_operation:
+            for name, count in sorted(self.unique_transitions_by_operation.items()):
+                lines.append(f"    {name}: {count}")
+        else:
+            lines.append("    (none)")
+
+        lines.append("  Operations:")
         if self.operation_counts:
             for name, count in sorted(self.operation_counts.items()):
                 lines.append(f"    {name}: {count}")
@@ -331,6 +342,9 @@ class _MetricsAccumulator:
 
     def build(self) -> ExplorationMetrics:
         """Return an immutable ``ExplorationMetrics`` snapshot."""
+        transitions_by_operation: Counter[str] = Counter(
+            transition.operation_name for transition in self._unique_transitions
+        )
         return ExplorationMetrics(
             runs=self._runs,
             total_steps=self._total_steps,
@@ -343,6 +357,9 @@ class _MetricsAccumulator:
             unique_states=len(self._unique_states),
             unique_transitions=len(self._unique_transitions),
             state_changing_steps=self._state_changing_steps,
+            unique_transitions_by_operation=dict(
+                sorted(transitions_by_operation.items())
+            ),
         )
 
 

@@ -97,6 +97,7 @@ runs.
 - `execution_rate` — `executed_steps / total_steps` (or `0.0` when `total_steps == 0`).
 - `unique_states` — Distinct `SystemState` fingerprints observed across all state-machine instances, including the initial state.
 - `unique_transitions` — Distinct state-changing transitions `(operation_name, before_state, after_state)` observed across all state-machine instances.
+- `unique_transitions_by_operation` — Distinct state-changing transitions grouped by operation class name (counts unique transitions per operation, not total executions).
 - `state_changing_steps` — Total executed steps that changed system state (rejected and no-mutation steps are not counted).
 - `operation_counts` — Attempted operations grouped by operation class name.
 - `outcome_counts` — Recorded entries grouped by `OperationOutcome.value`.
