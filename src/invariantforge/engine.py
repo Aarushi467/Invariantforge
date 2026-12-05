@@ -19,7 +19,8 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from hypothesis import HealthCheck, settings as hypothesis_settings
+from hypothesis import HealthCheck, seed as hypothesis_seed
+from hypothesis import settings as hypothesis_settings
 from hypothesis import strategies as st
 from hypothesis.stateful import (
     RuleBasedStateMachine,
@@ -312,6 +313,9 @@ class StatefulTestResult:
     passed: bool
     failure_report: FailureReport | None = None
     metrics: ExplorationMetrics | None = None
+    seed: int | None = None
+    max_examples: int | None = None
+    stateful_step_count: int | None = None
 
 
 class InvariantViolationError(AssertionError):
@@ -1105,6 +1109,7 @@ def run_stateful_test(
     max_examples: int = 60,
     stateful_step_count: int = 25,
     derandomize: bool = False,
+    seed: int | None = None,
     raise_on_violation: bool = False,
     coverage_guided: bool = False,
     enable_negative_probes: bool = False,
@@ -1114,7 +1119,25 @@ def run_stateful_test(
     When Hypothesis detects an ``InvariantViolationError``, it shrinks the
     failing sequence to a minimal counterexample before re-raising. This helper
     captures that shrunk ``FailureReport`` unless ``raise_on_violation=True``.
+
+    When ``seed`` is provided (an integer), it seeds Hypothesis's PRNG for this
+    run via ``@hypothesis.seed(seed)`` on an ephemeral state-machine subclass,
+    overriding ``derandomize`` for that invocation without mutating global
+    Hypothesis state.
     """
+    if isinstance(max_examples, bool) or not isinstance(max_examples, int) or max_examples < 1:
+        raise ValueError(f"max_examples must be an integer >= 1, got {max_examples!r}.")
+    if (
+        isinstance(stateful_step_count, bool)
+        or not isinstance(stateful_step_count, int)
+        or stateful_step_count < 1
+    ):
+        raise ValueError(
+            f"stateful_step_count must be an integer >= 1, got {stateful_step_count!r}."
+        )
+    if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int)):
+        raise ValueError(f"seed must be an integer or None, got {seed!r}.")
+
     is_guided_cls = issubclass(
         state_machine_cls,
         (CoverageGuidedStateMachine, ProbingCoverageGuidedStateMachine),
@@ -1158,10 +1181,13 @@ def run_stateful_test(
                 super().teardown()
 
     MetricsCollectingStateMachine.__name__ = effective_cls.__name__
+    machine_to_run: type[_BaseEcommerceStateMachine] = MetricsCollectingStateMachine
+    if seed is not None:
+        machine_to_run = hypothesis_seed(seed)(MetricsCollectingStateMachine)
 
     try:
         run_state_machine_as_test(
-            MetricsCollectingStateMachine,
+            machine_to_run,
             settings=test_settings,
         )
     except BaseException as exc:
@@ -1175,6 +1201,9 @@ def run_stateful_test(
             passed=False,
             failure_report=violation_error.report,
             metrics=accumulator.build(),
+            seed=seed,
+            max_examples=max_examples,
+            stateful_step_count=stateful_step_count,
         )
 
     return StatefulTestResult(
@@ -1182,4 +1211,7 @@ def run_stateful_test(
         passed=True,
         failure_report=None,
         metrics=accumulator.build(),
+        seed=seed,
+        max_examples=max_examples,
+        stateful_step_count=stateful_step_count,
     )

@@ -404,3 +404,195 @@ def test_cli_run_artifact_save_error_returns_two(
     assert exit_code == 2
     assert captured.out == ""
     assert "Failed to save failure artifact" in captured.err
+
+
+def test_cli_run_same_seed_and_examples_reproduces_identical_failing_sequence(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    artifact_one = tmp_path / "run1.json"
+    artifact_two = tmp_path / "run2.json"
+
+    exit_one = main(
+        [
+            "run",
+            "buggy_timeout_payment",
+            "--seed",
+            "42",
+            "--examples",
+            "60",
+            "--artifact",
+            str(artifact_one),
+            "--json",
+        ]
+    )
+    captured_one = capsys.readouterr()
+
+    exit_two = main(
+        [
+            "run",
+            "buggy_timeout_payment",
+            "--seed",
+            "42",
+            "--examples",
+            "60",
+            "--artifact",
+            str(artifact_two),
+            "--json",
+        ]
+    )
+    captured_two = capsys.readouterr()
+
+    assert exit_one == 1
+    assert exit_two == 1
+    assert captured_one.err == ""
+    assert captured_two.err == ""
+
+    payload_one = json.loads(captured_one.out)
+    payload_two = json.loads(captured_two.out)
+
+    assert payload_one["settings"] == {"examples": 60, "seed": 42}
+    assert payload_two["settings"] == {"examples": 60, "seed": 42}
+    assert payload_one["failure"] == payload_two["failure"]
+    assert payload_one["failure"]["violated_invariant"]["invariant_name"] == (
+        "no_duplicate_order_charges"
+    )
+    assert payload_one["failure"]["violated_invariant"]["message"] == (
+        payload_two["failure"]["violated_invariant"]["message"]
+    )
+    assert payload_one["failure"]["violated_invariant"]["details"] == (
+        payload_two["failure"]["violated_invariant"]["details"]
+    )
+    assert payload_one["failure"]["all_violations"] == (
+        payload_two["failure"]["all_violations"]
+    )
+    assert payload_one["failure"]["final_state"] == payload_two["failure"]["final_state"]
+    assert payload_one["failure"]["operation_sequence"] == (
+        payload_two["failure"]["operation_sequence"]
+    )
+
+    loaded_one = load_failure_artifact(artifact_one)
+    loaded_two = load_failure_artifact(artifact_two)
+    assert loaded_one.operations == loaded_two.operations
+    assert loaded_one.to_dict() == loaded_two.to_dict()
+    assert loaded_one.violated_invariant == "no_duplicate_order_charges"
+
+
+def test_cli_run_omitted_seed_generates_and_reports_reproducible_seed(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fixed_seed = 0x123456789ABCDEF0
+    randbits_calls: list[int] = []
+    forwarded_calls: list[dict[str, object]] = []
+    real_run_scenario = cli_module.run_scenario
+
+    def _fake_randbits(k: int) -> int:
+        randbits_calls.append(k)
+        return fixed_seed
+
+    def _spy_run_scenario(scenario: object, **kwargs: object) -> object:
+        forwarded_calls.append(dict(kwargs))
+        return real_run_scenario(scenario, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cli_module.secrets, "randbits", _fake_randbits)
+    monkeypatch.setattr(cli_module, "run_scenario", _spy_run_scenario)
+
+    # Human-readable output generates one 64-bit seed, passes it to run_scenario(),
+    # and prints it alongside the examples count.
+    human_exit = main(["run", "buggy_timeout_payment", "--examples", "60"])
+    human_captured = capsys.readouterr()
+
+    assert human_exit == 1
+    assert human_captured.err == ""
+    assert randbits_calls == [64]
+    assert forwarded_calls == [{"max_examples": 60, "seed": fixed_seed}]
+    assert f"Seed: {fixed_seed}" in human_captured.out
+    assert "Examples: 60" in human_captured.out
+
+    # JSON output generates one 64-bit seed, passes it to run_scenario(), reports it
+    # in settings, and rerunning with that explicit seed reproduces the full failure.
+    randbits_calls.clear()
+    forwarded_calls.clear()
+
+    initial_exit = main(["run", "buggy_timeout_payment", "--examples", "60", "--json"])
+    initial_captured = capsys.readouterr()
+    assert initial_exit == 1
+    assert initial_captured.err == ""
+    assert randbits_calls == [64]
+    assert forwarded_calls == [{"max_examples": 60, "seed": fixed_seed}]
+
+    initial_payload = json.loads(initial_captured.out)
+    assert initial_payload["settings"] == {"examples": 60, "seed": fixed_seed}
+
+    randbits_calls.clear()
+    forwarded_calls.clear()
+
+    rerun_exit = main(
+        [
+            "run",
+            "buggy_timeout_payment",
+            "--seed",
+            str(fixed_seed),
+            "--examples",
+            "60",
+            "--json",
+        ]
+    )
+    rerun_captured = capsys.readouterr()
+    assert rerun_exit == 1
+    assert rerun_captured.err == ""
+    assert randbits_calls == []
+    assert forwarded_calls == [{"max_examples": 60, "seed": fixed_seed}]
+
+    rerun_payload = json.loads(rerun_captured.out)
+    assert rerun_payload["settings"] == {"examples": 60, "seed": fixed_seed}
+    assert rerun_payload["failure"] == initial_payload["failure"]
+
+
+def test_cli_run_examples_and_seed_are_forwarded_to_run_scenario(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    recorded_kwargs: dict[str, object] = {}
+    real_run_scenario = cli_module.run_scenario
+
+    def _spy(scenario: object, **kwargs: object) -> object:
+        recorded_kwargs.update(kwargs)
+        return real_run_scenario(scenario, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cli_module, "run_scenario", _spy)
+
+    exit_code = main(
+        ["run", "idempotent_payment", "--seed", "12345", "--examples", "5", "--json"]
+    )
+    captured = capsys.readouterr()
+
+    assert exit_code == 0
+    assert captured.err == ""
+    assert recorded_kwargs == {"max_examples": 5, "seed": 12345}
+
+    payload = json.loads(captured.out)
+    assert payload["passed"] is True
+    assert payload["settings"] == {"examples": 5, "seed": 12345}
+
+
+@pytest.mark.parametrize(
+    "bad_args",
+    [
+        ["run", "idempotent_payment", "--examples", "0"],
+        ["run", "idempotent_payment", "--examples", "-1"],
+        ["run", "idempotent_payment", "--examples", "abc"],
+        ["run", "idempotent_payment", "--seed", "not-an-int"],
+    ],
+)
+def test_cli_run_invalid_seed_or_examples_returns_two(
+    bad_args: list[str],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    exit_code = main(bad_args)
+    captured = capsys.readouterr()
+
+    assert exit_code == 2
+    assert captured.out == ""
+    assert captured.err != ""

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import secrets
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -21,6 +22,8 @@ from invariantforge.scenarios import (
     idempotent_payment_scenario,
     run_scenario,
 )
+
+DEFAULT_RUN_EXAMPLES: int = 60
 
 SCENARIO_REGISTRY: dict[str, Callable[[], ScenarioConfig]] = {
     "buggy_timeout_payment": buggy_timeout_payment_scenario,
@@ -49,6 +52,24 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument(
         "scenario",
         help="Name of the built-in scenario to run.",
+    )
+    run_parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help=(
+            "Optional integer seed for reproducible Hypothesis exploration "
+            "(a random 64-bit integer seed is generated if omitted)."
+        ),
+    )
+    run_parser.add_argument(
+        "--examples",
+        type=int,
+        default=DEFAULT_RUN_EXAMPLES,
+        help=(
+            "Maximum number of Hypothesis examples to generate "
+            f"(default: {DEFAULT_RUN_EXAMPLES})."
+        ),
     )
     run_parser.add_argument(
         "--artifact",
@@ -88,7 +109,14 @@ def _cmd_scenarios() -> int:
     return 0
 
 
-def _cmd_run(scenario_name: str, artifact_path: Path | None, as_json: bool) -> int:
+def _cmd_run(
+    scenario_name: str,
+    artifact_path: Path | None,
+    as_json: bool,
+    *,
+    seed: int | None = None,
+    examples: int = DEFAULT_RUN_EXAMPLES,
+) -> int:
     scenario_factory = SCENARIO_REGISTRY.get(scenario_name)
     if scenario_factory is None:
         available = ", ".join(sorted(SCENARIO_REGISTRY))
@@ -99,9 +127,22 @@ def _cmd_run(scenario_name: str, artifact_path: Path | None, as_json: bool) -> i
         )
         return 2
 
+    if examples < 1:
+        print(
+            f"Error: --examples must be an integer >= 1, got {examples}.",
+            file=sys.stderr,
+        )
+        return 2
+
+    effective_seed = secrets.randbits(64) if seed is None else seed
+
     try:
         scenario = scenario_factory()
-        result = run_scenario(scenario)
+        result = run_scenario(
+            scenario,
+            max_examples=examples,
+            seed=effective_seed,
+        )
     except Exception as exc:
         print(
             f"Error: Run failed unexpectedly for scenario {scenario_name!r}: {exc}",
@@ -127,11 +168,18 @@ def _cmd_run(scenario_name: str, artifact_path: Path | None, as_json: bool) -> i
             )
             return 2
 
+    reported_seed = effective_seed if result.seed is None else result.seed
+    reported_examples = examples if result.max_examples is None else result.max_examples
+
     if as_json:
         payload: dict[str, Any] = {
             "scenario": result.scenario_name,
             "passed": result.passed,
             "status": "PASS" if result.passed else "FAIL",
+            "settings": {
+                "examples": reported_examples,
+                "seed": reported_seed,
+            },
             "failure": (
                 result.failure_report.to_dict()
                 if result.failure_report is not None
@@ -146,6 +194,8 @@ def _cmd_run(scenario_name: str, artifact_path: Path | None, as_json: bool) -> i
         print(json.dumps(payload, indent=2, sort_keys=True))
     else:
         print(f"Scenario: {result.scenario_name}")
+        print(f"Seed: {reported_seed}")
+        print(f"Examples: {reported_examples}")
         if result.passed:
             print("Result: PASS")
         else:
@@ -232,7 +282,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "scenarios":
         return _cmd_scenarios()
     if args.command == "run":
-        return _cmd_run(args.scenario, args.artifact, args.as_json)
+        return _cmd_run(
+            args.scenario,
+            args.artifact,
+            args.as_json,
+            seed=args.seed,
+            examples=args.examples,
+        )
     if args.command == "replay":
         return _cmd_replay(args.artifact, args.scenario)
 
