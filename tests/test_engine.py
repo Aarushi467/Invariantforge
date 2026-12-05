@@ -27,6 +27,7 @@ from invariantforge.operations import (
     RetryPayment,
 )
 from invariantforge.scenarios import (
+    buggy_timeout_payment_scenario,
     constrained_inventory_scenario,
     idempotent_payment_scenario,
     run_scenario,
@@ -248,3 +249,70 @@ def test_hypothesis_stateful_engine_passes_constrained_inventory_scenario() -> N
     )
     assert result.passed is True
     assert result.failure_report is None
+
+
+def test_run_scenario_with_same_seed_reproduces_identical_failing_sequence() -> None:
+    first = run_scenario(
+        buggy_timeout_payment_scenario(),
+        max_examples=60,
+        stateful_step_count=25,
+        seed=42,
+    )
+    second = run_scenario(
+        buggy_timeout_payment_scenario(),
+        max_examples=60,
+        stateful_step_count=25,
+        seed=42,
+    )
+
+    assert first.passed is False
+    assert second.passed is False
+    assert first.failure_report is not None
+    assert second.failure_report is not None
+    assert first.seed == 42
+    assert second.seed == 42
+    assert first.max_examples == 60
+    assert first.stateful_step_count == 25
+    assert first.failure_report.operation_sequence == second.failure_report.operation_sequence
+    assert first.failure_report.violated_invariant == second.failure_report.violated_invariant
+    assert (
+        first.failure_report.violated_invariant.invariant_name
+        == "no_duplicate_order_charges"
+    )
+    assert first.failure_report.all_violations == second.failure_report.all_violations
+    assert first.failure_report.final_state == second.failure_report.final_state
+    assert first.failure_report.to_dict() == second.failure_report.to_dict()
+
+
+def test_run_scenario_defaults_keep_seed_none_and_validate_inputs() -> None:
+    result = run_scenario(
+        idempotent_payment_scenario(),
+        max_examples=5,
+        stateful_step_count=10,
+        derandomize=True,
+    )
+    assert result.passed is True
+    assert result.seed is None
+    assert result.max_examples == 5
+    assert result.stateful_step_count == 10
+
+    with pytest.raises(ValueError, match="max_examples"):
+        run_scenario(idempotent_payment_scenario(), max_examples=0)
+    with pytest.raises(ValueError, match="max_examples"):
+        run_scenario(idempotent_payment_scenario(), max_examples=-5)
+    with pytest.raises(ValueError, match="max_examples"):
+        run_scenario(idempotent_payment_scenario(), max_examples=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="max_examples"):
+        run_scenario(idempotent_payment_scenario(), max_examples=False)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="stateful_step_count"):
+        run_scenario(idempotent_payment_scenario(), stateful_step_count=0)
+    with pytest.raises(ValueError, match="stateful_step_count"):
+        run_scenario(idempotent_payment_scenario(), stateful_step_count=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="stateful_step_count"):
+        run_scenario(idempotent_payment_scenario(), stateful_step_count=False)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="seed"):
+        run_scenario(idempotent_payment_scenario(), seed=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="seed"):
+        run_scenario(idempotent_payment_scenario(), seed=False)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="seed"):
+        run_scenario(idempotent_payment_scenario(), seed="42")  # type: ignore[arg-type]
