@@ -259,24 +259,29 @@ This replays the exact same saved operation sequence against the idempotent
 payment processor and passes (exit code `0`), demonstrating that idempotency
 keys prevent the duplicate charge.
 
-### Reproducible runs with `--seed` and `--examples`
+### Reproducible runs with `--seed`, `--examples`, and `--steps`
 
-Every `invariantforge run` invocation prints the concrete `Seed` and `Examples`
-count used. If `--seed` is omitted, the CLI generates a random 64-bit integer
-seed for that run and prints it so you can reproduce the exploration directly:
+Every `invariantforge run` invocation prints the concrete `Seed`, `Examples`,
+and `Steps` settings used. If `--seed` is omitted, the CLI generates a random
+64-bit integer seed for that run and prints it so you can reproduce the
+exploration directly:
 
 ```bash
-invariantforge run buggy_timeout_payment --seed 42 --examples 60
-invariantforge run idempotent_payment --seed 42 --examples 20
+invariantforge run buggy_timeout_payment --seed 42 --examples 60 --steps 25
+invariantforge run idempotent_payment --seed 42 --examples 10 --steps 25
 ```
 
 - `--seed <int>` seeds Hypothesis's PRNG for that run. Rerunning with the same
-  scenario, `--seed`, and `--examples` reproduces the same failing operation
-  sequence on the same code, Python version, and Hypothesis version.
+  scenario, `--seed`, `--examples`, and `--steps` reproduces the same failing
+  operation sequence on the same code, Python version, and Hypothesis version.
 - `--examples <int>` controls Hypothesis's `max_examples` budget (default `60`;
   must be `>= 1`). Note that `ExplorationMetrics.runs` counts all observed
   state-machine teardowns (including shrinking/replay instances) and may differ
   from `--examples`.
+- `--steps <int>` controls the state-machine step budget (`stateful_step_count`)
+  per generated example (default `25`; must be `>= 1`), which is distinct from
+  the `--examples` count and the total observed steps aggregated across runs in
+  `ExplorationMetrics`.
 - For portable reproduction across versions or comparing a buggy trace against
   the fixed scenario, save a failure artifact with `--artifact` and use
   `invariantforge replay`.
@@ -284,12 +289,12 @@ invariantforge run idempotent_payment --seed 42 --examples 20
 ### Machine-readable JSON output
 
 ```bash
-invariantforge run idempotent_payment --seed 42 --examples 20 --json
+invariantforge run idempotent_payment --seed 42 --examples 10 --steps 25 --json
 ```
 
 With `--json`, `invariantforge run` emits valid JSON only to `stdout`
 containing the scenario name, pass/fail status (`passed` and `status`),
-exploration `settings` (`seed` and `examples`), failure information
+exploration `settings` (`seed`, `examples`, and `steps`), failure information
 (`failure`, or `null` when passing), exploration `metrics`, and
 `artifact_path` when an artifact was written. Errors and diagnostics are sent
 to `stderr`.

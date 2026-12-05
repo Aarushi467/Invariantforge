@@ -24,6 +24,7 @@ from invariantforge.scenarios import (
 )
 
 DEFAULT_RUN_EXAMPLES: int = 60
+DEFAULT_RUN_STEPS: int = 25
 
 SCENARIO_REGISTRY: dict[str, Callable[[], ScenarioConfig]] = {
     "buggy_timeout_payment": buggy_timeout_payment_scenario,
@@ -72,6 +73,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     run_parser.add_argument(
+        "--steps",
+        type=int,
+        default=DEFAULT_RUN_STEPS,
+        help=(
+            "Maximum number of state-machine steps per generated example "
+            f"(default: {DEFAULT_RUN_STEPS})."
+        ),
+    )
+    run_parser.add_argument(
         "--artifact",
         type=Path,
         default=None,
@@ -116,6 +126,7 @@ def _cmd_run(
     *,
     seed: int | None = None,
     examples: int = DEFAULT_RUN_EXAMPLES,
+    steps: int = DEFAULT_RUN_STEPS,
 ) -> int:
     scenario_factory = SCENARIO_REGISTRY.get(scenario_name)
     if scenario_factory is None:
@@ -134,6 +145,13 @@ def _cmd_run(
         )
         return 2
 
+    if steps < 1:
+        print(
+            f"Error: --steps must be an integer >= 1, got {steps}.",
+            file=sys.stderr,
+        )
+        return 2
+
     effective_seed = secrets.randbits(64) if seed is None else seed
 
     try:
@@ -141,6 +159,7 @@ def _cmd_run(
         result = run_scenario(
             scenario,
             max_examples=examples,
+            stateful_step_count=steps,
             seed=effective_seed,
         )
     except Exception as exc:
@@ -170,6 +189,9 @@ def _cmd_run(
 
     reported_seed = effective_seed if result.seed is None else result.seed
     reported_examples = examples if result.max_examples is None else result.max_examples
+    reported_steps = (
+        steps if result.stateful_step_count is None else result.stateful_step_count
+    )
 
     if as_json:
         payload: dict[str, Any] = {
@@ -179,6 +201,7 @@ def _cmd_run(
             "settings": {
                 "examples": reported_examples,
                 "seed": reported_seed,
+                "steps": reported_steps,
             },
             "failure": (
                 result.failure_report.to_dict()
@@ -196,6 +219,7 @@ def _cmd_run(
         print(f"Scenario: {result.scenario_name}")
         print(f"Seed: {reported_seed}")
         print(f"Examples: {reported_examples}")
+        print(f"Steps: {reported_steps}")
         if result.passed:
             print("Result: PASS")
         else:
@@ -288,6 +312,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.as_json,
             seed=args.seed,
             examples=args.examples,
+            steps=args.steps,
         )
     if args.command == "replay":
         return _cmd_replay(args.artifact, args.scenario)
