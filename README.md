@@ -95,6 +95,9 @@ runs.
 - `precondition_failed_steps` — Entries with outcome `OperationOutcome.PRECONDITION_FAILED`.
 - `other_rejected_steps` — Entries where `entry.result.executed` is `False` and the outcome is not `PRECONDITION_FAILED`.
 - `execution_rate` — `executed_steps / total_steps` (or `0.0` when `total_steps == 0`).
+- `unique_states` — Distinct `SystemState` fingerprints observed across all state-machine instances, including the initial state.
+- `unique_transitions` — Distinct state-changing transitions `(operation_name, before_state, after_state)` observed across all state-machine instances.
+- `state_changing_steps` — Total executed steps that changed system state (rejected and no-mutation steps are not counted).
 - `operation_counts` — Attempted operations grouped by operation class name.
 - `outcome_counts` — Recorded entries grouped by `OperationOutcome.value`.
 - `milestone_counts` — Executed lifecycle milestone counts:
@@ -123,8 +126,9 @@ metrics_dict = result.metrics.to_dict()
 ```
 
 `format_summary()` returns a deterministic human-readable summary of runs,
-steps, execution rate, operations, outcomes, and milestones. `to_dict()` returns
-a JSON-serializable dictionary with sorted count mappings.
+steps, execution rate, state-transition coverage, operations, outcomes, and
+milestones. `to_dict()` returns a JSON-serializable dictionary with sorted
+count mappings.
 
 ## Portable Failure Artifacts
 

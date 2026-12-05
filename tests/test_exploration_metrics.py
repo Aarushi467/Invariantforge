@@ -5,14 +5,21 @@ from __future__ import annotations
 import json
 from collections import Counter
 
+import pytest
+
+import invariantforge.engine as engine_module
 from invariantforge.engine import (
     ExplorationMetrics,
+    InvariantEngine,
     OperationHistoryEntry,
+    StateTransition,
     StatefulTestResult,
     _MetricsAccumulator,
+    _state_fingerprint,
     create_state_machine,
     run_stateful_test,
 )
+from invariantforge.models import Order, SystemState
 from invariantforge.operations import (
     CancelOrder,
     ChargePayment,
@@ -26,6 +33,7 @@ from invariantforge.operations import (
 )
 from invariantforge.scenarios import (
     buggy_timeout_payment_scenario,
+    create_engine_for_scenario,
     idempotent_payment_scenario,
     replay_sequence_for_scenario,
     run_scenario,
@@ -275,6 +283,9 @@ def test_metrics_to_dict_returns_ordinary_json_serializable_values() -> None:
             "orders_confirmed": 1,
             "ambiguous_timeouts": 1,
         },
+        unique_states=4,
+        unique_transitions=3,
+        state_changing_steps=3,
     )
 
     as_dict = metrics.to_dict()
@@ -293,6 +304,9 @@ def test_metrics_to_dict_returns_ordinary_json_serializable_values() -> None:
         "precondition_failed_steps": 1,
         "other_rejected_steps": 0,
         "execution_rate": 0.75,
+        "unique_states": 4,
+        "unique_transitions": 3,
+        "state_changing_steps": 3,
         "operation_counts": {
             "ChargePayment": 2,
             "ReserveInventory": 2,
@@ -462,6 +476,7 @@ def test_format_summary_for_empty_and_populated_metrics() -> None:
             "  Runs observed: 0",
             "  Steps: 0 total (0 executed, 0 precondition failed, 0 other rejected)",
             "  Execution rate: 0.0%",
+            "  State coverage: 0 unique states, 0 unique transitions, 0 state-changing steps",
             "  Operations:",
             "    (none)",
             "  Outcomes:",
@@ -483,6 +498,9 @@ def test_format_summary_for_empty_and_populated_metrics() -> None:
             "orders_confirmed": 1,
             "ambiguous_timeouts": 0,
         },
+        unique_states=5,
+        unique_transitions=3,
+        state_changing_steps=3,
     )
     assert populated.format_summary() == "\n".join(
         [
@@ -490,6 +508,7 @@ def test_format_summary_for_empty_and_populated_metrics() -> None:
             "  Runs observed: 3",
             "  Steps: 4 total (3 executed, 1 precondition failed, 0 other rejected)",
             "  Execution rate: 75.0%",
+            "  State coverage: 5 unique states, 3 unique transitions, 3 state-changing steps",
             "  Operations:",
             "    ConfirmOrder: 2",
             "    ReserveInventory: 2",
@@ -525,13 +544,290 @@ def test_stateful_run_populates_milestone_counts_schema_and_summary() -> None:
         isinstance(value, int) and value >= 0
         for value in result.metrics.milestone_counts.values()
     )
+    assert result.metrics.unique_states >= 1
+    assert result.metrics.unique_transitions >= 1
+    assert result.metrics.state_changing_steps > 0
+    assert (
+        result.metrics.unique_transitions
+        <= result.metrics.state_changing_steps
+        <= result.metrics.executed_steps
+    )
 
     serialized = result.metrics.to_dict()
     assert list(serialized["milestone_counts"].keys()) == expected_keys
+    assert serialized["unique_states"] == result.metrics.unique_states
+    assert serialized["unique_transitions"] == result.metrics.unique_transitions
+    assert serialized["state_changing_steps"] == result.metrics.state_changing_steps
     assert json.loads(json.dumps(serialized)) == serialized
 
     summary = result.metrics.format_summary()
     assert "Exploration Metrics Summary" in summary
+    assert "State coverage:" in summary
     assert "Milestones:" in summary
     for key in expected_keys:
         assert f"    {key}: " in summary
+
+
+def test_transition_tracking_is_disabled_by_default_without_fingerprint_overhead(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fingerprint_calls = 0
+    real_fingerprint = engine_module._state_fingerprint
+
+    def _counting_fingerprint(state: SystemState) -> tuple[object, ...]:
+        nonlocal fingerprint_calls
+        fingerprint_calls += 1
+        return real_fingerprint(state)
+
+    monkeypatch.setattr(engine_module, "_state_fingerprint", _counting_fingerprint)
+
+    engine = InvariantEngine(
+        initial_state=SystemState(inventory={"SKU-1": 5}),
+        payment_processor=IdempotentPaymentProcessor(),
+    )
+    assert engine.track_transitions is False
+    assert engine.observed_states == set()
+    assert engine.observed_transitions == []
+    assert fingerprint_calls == 0
+
+    entry = engine.execute(
+        ReserveInventory(order_id="ORD-1", sku="SKU-1", quantity=1, unit_price_cents=1000)
+    )
+    assert entry.result.executed is True
+    assert engine.observed_states == set()
+    assert engine.observed_transitions == []
+    # Valid non-payment operation with tracking disabled incurs zero fingerprint calls.
+    assert fingerprint_calls == 0
+
+    scenario_engine = create_engine_for_scenario(idempotent_payment_scenario())
+    assert scenario_engine.track_transitions is False
+    assert scenario_engine.observed_states == set()
+    assert scenario_engine.observed_transitions == []
+
+
+def test_transition_tracking_records_initial_state_even_with_zero_operations() -> None:
+    initial_state = SystemState(inventory={"SKU-1": 3})
+    expected_initial_fp = _state_fingerprint(initial_state)
+
+    engine = InvariantEngine(
+        initial_state=initial_state,
+        payment_processor=IdempotentPaymentProcessor(),
+        track_transitions=True,
+    )
+    assert engine.track_transitions is True
+    assert engine.observed_states == {expected_initial_fp}
+    assert engine.observed_transitions == []
+
+    accumulator = _MetricsAccumulator()
+    accumulator.record_history(
+        engine.history,
+        observed_states=engine.observed_states,
+        observed_transitions=engine.observed_transitions,
+    )
+    metrics = accumulator.build()
+    assert metrics.runs == 1
+    assert metrics.total_steps == 0
+    assert metrics.unique_states == 1
+    assert metrics.unique_transitions == 0
+    assert metrics.state_changing_steps == 0
+
+
+def test_repeated_identical_transitions_count_once_as_unique_transition() -> None:
+    accumulator = _MetricsAccumulator()
+
+    for _ in range(2):
+        engine = InvariantEngine(
+            initial_state=SystemState(inventory={"SKU-1": 5}),
+            payment_processor=IdempotentPaymentProcessor(),
+            track_transitions=True,
+        )
+        engine.execute(
+            ReserveInventory(order_id="ORD-1", sku="SKU-1", quantity=1, unit_price_cents=1000)
+        )
+        engine.execute(
+            ChargePayment(order_id="ORD-1", idempotency_key="key-1")
+        )
+        accumulator.record_history(
+            engine.history,
+            observed_states=engine.observed_states,
+            observed_transitions=engine.observed_transitions,
+        )
+
+    metrics = accumulator.build()
+    assert metrics.runs == 2
+    assert metrics.total_steps == 4
+    assert metrics.executed_steps == 4
+    assert metrics.unique_states == 3
+    assert metrics.unique_transitions == 2
+    assert metrics.state_changing_steps == 4
+    assert metrics.operation_counts == {
+        "ChargePayment": 2,
+        "ReserveInventory": 2,
+    }
+
+
+def test_different_operation_types_are_distinct_transitions() -> None:
+    # 1. Even if two transitions share identical before/after fingerprints,
+    #    distinct operation class names produce distinct StateTransition entries.
+    fp_a = _state_fingerprint(SystemState(inventory={"SKU-1": 2}))
+    fp_b = _state_fingerprint(SystemState(inventory={"SKU-1": 1}))
+    t1 = StateTransition("ReserveInventory", fp_a, fp_b)
+    t2 = StateTransition("CancelOrder", fp_a, fp_b)
+    assert t1 != t2
+
+    acc = _MetricsAccumulator()
+    acc.record_history(
+        [],
+        observed_states={fp_a, fp_b},
+        observed_transitions=[t1, t2],
+    )
+    acc_metrics = acc.build()
+    assert acc_metrics.unique_states == 2
+    assert acc_metrics.unique_transitions == 2
+    assert acc_metrics.state_changing_steps == 2
+
+    # 2. Two real engine branches starting from the same reserved state using
+    #    ReleaseInventory vs CancelOrder record distinct transitions.
+    engine_release = InvariantEngine(
+        initial_state=SystemState(inventory={"SKU-1": 3}),
+        payment_processor=IdempotentPaymentProcessor(),
+        track_transitions=True,
+    )
+    engine_release.execute(
+        ReserveInventory(order_id="ORD-1", sku="SKU-1", quantity=1, unit_price_cents=1000)
+    )
+    engine_release.execute(ReleaseInventory(order_id="ORD-1"))
+
+    engine_cancel = InvariantEngine(
+        initial_state=SystemState(inventory={"SKU-1": 3}),
+        payment_processor=IdempotentPaymentProcessor(),
+        track_transitions=True,
+    )
+    engine_cancel.execute(
+        ReserveInventory(order_id="ORD-1", sku="SKU-1", quantity=1, unit_price_cents=1000)
+    )
+    engine_cancel.execute(CancelOrder(order_id="ORD-1"))
+
+    assert engine_release.observed_transitions[1].operation_name == "ReleaseInventory"
+    assert engine_cancel.observed_transitions[1].operation_name == "CancelOrder"
+    assert (
+        engine_release.observed_transitions[1].before_state
+        == engine_cancel.observed_transitions[1].before_state
+    )
+    assert engine_release.observed_transitions[1] != engine_cancel.observed_transitions[1]
+
+    branch_acc = _MetricsAccumulator()
+    for engine in (engine_release, engine_cancel):
+        branch_acc.record_history(
+            engine.history,
+            observed_states=engine.observed_states,
+            observed_transitions=engine.observed_transitions,
+        )
+    branch_metrics = branch_acc.build()
+    # Initial state + shared reserved state + released state + cancelled state = 4 states.
+    assert branch_metrics.unique_states == 4
+    # Shared ReserveInventory + ReleaseInventory + CancelOrder = 3 unique transitions.
+    assert branch_metrics.unique_transitions == 3
+    assert branch_metrics.state_changing_steps == 4
+
+
+def test_rejected_and_no_mutation_operations_do_not_count_as_transitions() -> None:
+    class RejectingAndNoOpProcessor:
+        name: str = "reject_or_noop"
+
+        def process_payment(
+            self,
+            state: SystemState,
+            order: Order,
+            idempotency_key: str,
+            *,
+            simulate_timeout: bool = False,
+            simulate_failure: bool = False,
+        ) -> OperationResult:
+            if simulate_failure:
+                # Processor-level rejection leaving state untouched.
+                return OperationResult(
+                    executed=False,
+                    outcome=OperationOutcome.PAYMENT_FAILED,
+                    message="Clean rejection without mutation.",
+                )
+            # Executed no-op leaving state untouched.
+            return OperationResult(
+                executed=True,
+                outcome=OperationOutcome.SUCCEEDED,
+                message="No-op execution without state change.",
+            )
+
+    engine = InvariantEngine(
+        initial_state=SystemState(inventory={"SKU-1": 3}),
+        payment_processor=RejectingAndNoOpProcessor(),
+        track_transitions=True,
+    )
+    initial_fp = _state_fingerprint(engine.state)
+
+    # 1. Precondition-rejected operation leaves state unchanged.
+    rejected_precond = engine.execute(ReleaseInventory(order_id="ORD-MISSING"))
+    assert rejected_precond.result.executed is False
+    assert rejected_precond.result.outcome == OperationOutcome.PRECONDITION_FAILED
+    assert engine.observed_states == {initial_fp}
+    assert engine.observed_transitions == []
+
+    # 2. Valid state-changing reservation counts as 1 transition.
+    reserved = engine.execute(
+        ReserveInventory(order_id="ORD-1", sku="SKU-1", quantity=1, unit_price_cents=1000)
+    )
+    assert reserved.result.executed is True
+    assert len(engine.observed_states) == 2
+    assert len(engine.observed_transitions) == 1
+
+    # 3. Processor-level rejection (executed=False, no mutation) does not count.
+    rejected_proc = engine.execute(
+        ChargePayment(order_id="ORD-1", idempotency_key="k1", simulate_failure=True)
+    )
+    assert rejected_proc.result.executed is False
+    assert len(engine.observed_states) == 2
+    assert len(engine.observed_transitions) == 1
+
+    # 4. Executed no-op (executed=True, no state change) does not count.
+    noop_exec = engine.execute(
+        ChargePayment(order_id="ORD-1", idempotency_key="k2", simulate_failure=False)
+    )
+    assert noop_exec.result.executed is True
+    assert len(engine.observed_states) == 2
+    assert len(engine.observed_transitions) == 1
+
+    acc = _MetricsAccumulator()
+    acc.record_history(
+        engine.history,
+        observed_states=engine.observed_states,
+        observed_transitions=engine.observed_transitions,
+    )
+    metrics = acc.build()
+    assert metrics.total_steps == 4
+    assert metrics.executed_steps == 2
+    assert metrics.precondition_failed_steps == 1
+    assert metrics.other_rejected_steps == 1
+    assert metrics.unique_states == 2
+    assert metrics.unique_transitions == 1
+    assert metrics.state_changing_steps == 1
+
+    # 5. Real Hypothesis run with negative probes records rejections without
+    #    counting them as state-changing transitions.
+    probed_result = run_scenario(
+        idempotent_payment_scenario(),
+        max_examples=15,
+        stateful_step_count=12,
+        derandomize=True,
+        enable_negative_probes=True,
+    )
+    assert probed_result.passed is True
+    assert probed_result.metrics is not None
+    assert probed_result.metrics.precondition_failed_steps > 0
+    assert probed_result.metrics.unique_states >= 1
+    assert probed_result.metrics.unique_transitions >= 1
+    assert (
+        probed_result.metrics.unique_transitions
+        <= probed_result.metrics.state_changing_steps
+        <= probed_result.metrics.executed_steps
+        < probed_result.metrics.total_steps
+    )
