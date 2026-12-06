@@ -37,10 +37,15 @@ class OperationOutcome(StrEnum):
 
 @dataclass(frozen=True)
 class OperationResult:
-    """Result returned after attempting to execute an operation."""
+    """Result returned after attempting to execute an operation.
+
+    ``outcome`` accepts any ``StrEnum`` (such as ``GenericOutcome`` for custom
+    domain adapters or ``OperationOutcome`` for the built-in e-commerce domain)
+    so outcomes remain structured, typed, and JSON-serializable via ``.value``.
+    """
 
     executed: bool
-    outcome: OperationOutcome
+    outcome: StrEnum
     message: str
     details: dict[str, Any] = field(default_factory=dict)
 

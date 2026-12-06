@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeVar
 
 from invariantforge.models import (
     OrderPaymentState,
@@ -39,7 +39,8 @@ class InvariantViolation:
         }
 
 
-InvariantCheck = Callable[[SystemState], InvariantViolation | None]
+StateT = TypeVar("StateT")
+InvariantCheck = Callable[[StateT], InvariantViolation | None]
 
 
 def check_inventory_non_negative(state: SystemState) -> InvariantViolation | None:
@@ -430,7 +431,7 @@ def check_payment_and_order_state_consistency(
     return None
 
 
-DEFAULT_INVARIANTS: tuple[InvariantCheck, ...] = (
+DEFAULT_INVARIANTS: tuple[InvariantCheck[SystemState], ...] = (
     check_inventory_non_negative,
     check_no_duplicate_order_charges,
     check_confirmed_orders_have_valid_reservation,
@@ -440,8 +441,8 @@ DEFAULT_INVARIANTS: tuple[InvariantCheck, ...] = (
 
 
 def check_all_invariants(
-    state: SystemState,
-    invariants: Sequence[InvariantCheck] = DEFAULT_INVARIANTS,
+    state: StateT,
+    invariants: Sequence[InvariantCheck[StateT]] = DEFAULT_INVARIANTS,  # type: ignore[assignment]
 ) -> list[InvariantViolation]:
     """Run all configured invariant checks against ``state`` and return violations."""
     violations: list[InvariantViolation] = []
