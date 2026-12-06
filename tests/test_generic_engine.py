@@ -6,13 +6,17 @@ e-commerce models, operations, payment processors, or scenarios.
 
 from __future__ import annotations
 
+import ast
+import inspect
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
 import pytest
 
+import invariantforge.metrics as metrics_module
 from invariantforge.adapter import (
     GenericOutcome,
     OperationResult,
@@ -22,10 +26,14 @@ from invariantforge.adapter import (
 from invariantforge.engine import (
     InvariantEngine,
     InvariantViolationError,
-    StateTransition,
-    _MetricsAccumulator,
 )
 from invariantforge.invariants import InvariantViolation
+from invariantforge.metrics import (
+    HistoryStep,
+    MetricsAccumulator,
+    MilestoneExtractor,
+    StateTransition,
+)
 
 
 class WalletOutcome(StrEnum):
@@ -367,8 +375,9 @@ def test_generic_engine_tracks_state_transition_coverage_and_aggregates_metrics(
     assert untracked.observed_states == set()
     assert untracked.observed_transitions == []
 
-    # With tracking enabled, aggregate across repeated and branching wallet runs.
-    acc = _MetricsAccumulator()
+    # With tracking enabled, aggregate across repeated and branching wallet runs
+    # using the domain-agnostic MetricsAccumulator (no e-commerce milestones).
+    acc = MetricsAccumulator()
     for _ in range(2):
         engine = InvariantEngine(
             initial_state=WalletState(balance_cents=0),
@@ -407,6 +416,8 @@ def test_generic_engine_tracks_state_transition_coverage_and_aggregates_metrics(
     assert metrics.precondition_failed_steps == 2
     assert metrics.other_rejected_steps == 2
     assert metrics.state_changing_steps == 6
+    # Generic accumulator without a domain extractor records no e-commerce milestones.
+    assert metrics.milestone_counts == {}
     # States: (0,0,F), (50,1,F), (30,2,F), (100,1,F), (100,1,T) = 5 unique states.
     assert metrics.unique_states == 5
     # Unique transitions: Deposit(50), Withdraw(20), Deposit(100), FreezeWallet = 4.
@@ -417,3 +428,131 @@ def test_generic_engine_tracks_state_transition_coverage_and_aggregates_metrics(
         "Withdraw": 1,
     }
     assert isinstance(branch_engine.observed_transitions[0], StateTransition)
+
+
+def test_generic_metrics_module_has_no_ecommerce_dependencies() -> None:
+    source = inspect.getsource(metrics_module)
+    tree = ast.parse(source)
+
+    imported_modules: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported_modules.add(alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            imported_modules.add(node.module)
+
+    # Generic metrics module must stay independent of any invariantforge domain module.
+    assert not any(
+        mod.startswith("invariantforge") for mod in imported_modules
+    ), f"Unexpected internal imports in metrics.py: {sorted(imported_modules)}"
+
+    for forbidden_symbol in (
+        "ConfirmOrder",
+        "CancelOrder",
+        "ChargePayment",
+        "RetryPayment",
+        "AMBIGUOUS_TIMEOUT",
+        "IDEMPOTENT_REPLAY",
+        "orders_confirmed",
+        "refunded_cancellations",
+    ):
+        assert forbidden_symbol not in source
+
+
+def test_generic_metrics_supports_custom_domain_milestone_extractor() -> None:
+    class WalletMilestoneExtractor:
+        @property
+        def milestone_names(self) -> tuple[str, ...]:
+            return ("large_deposits", "overdraft_rejections", "wallet_frozen")
+
+        def extract_milestones(
+            self,
+            history: Sequence[HistoryStep],
+        ) -> dict[str, int]:
+            counts = {name: 0 for name in self.milestone_names}
+            for entry in history:
+                if (
+                    entry.result.executed
+                    and isinstance(entry.operation, Deposit)
+                    and entry.operation.amount_cents >= 100
+                ):
+                    counts["large_deposits"] += 1
+                elif (
+                    entry.result.executed
+                    and isinstance(entry.operation, FreezeWallet)
+                ):
+                    counts["wallet_frozen"] += 1
+                elif (
+                    not entry.result.executed
+                    and entry.result.outcome == WalletOutcome.INSUFFICIENT_FUNDS
+                ):
+                    counts["overdraft_rejections"] += 1
+            return counts
+
+    extractor: MilestoneExtractor = WalletMilestoneExtractor()
+    acc = MetricsAccumulator(milestone_extractor=extractor)
+
+    # Run 1: triggers a large deposit and an overdraft rejection (not frozen).
+    run_one = InvariantEngine(
+        initial_state=WalletState(balance_cents=0),
+        adapter=WalletAdapter(),
+        invariants=(check_wallet_balance_non_negative,),
+        track_transitions=True,
+    )
+    run_one.execute(Deposit(150))
+    run_one.execute(Withdraw(500))
+    acc.record_history(
+        run_one.history,
+        observed_states=run_one.observed_states,
+        observed_transitions=run_one.observed_transitions,
+    )
+
+    # Run 2: triggers wallet_frozen only; large_deposits and overdraft_rejections stay 0.
+    run_two = InvariantEngine(
+        initial_state=WalletState(balance_cents=0),
+        adapter=WalletAdapter(),
+        invariants=(check_wallet_balance_non_negative,),
+        track_transitions=True,
+    )
+    run_two.execute(Deposit(25))
+    run_two.execute(FreezeWallet())
+    acc.record_history(
+        run_two.history,
+        observed_states=run_two.observed_states,
+        observed_transitions=run_two.observed_transitions,
+    )
+
+    metrics = acc.build()
+    assert metrics.runs == 2
+    assert metrics.total_steps == 4
+    assert metrics.executed_steps == 3
+    assert metrics.other_rejected_steps == 1
+    assert metrics.state_changing_steps == 3
+    assert metrics.unique_transitions == 3
+    assert metrics.milestone_counts == {
+        "large_deposits": 1,
+        "overdraft_rejections": 1,
+        "wallet_frozen": 1,
+    }
+
+    serialized = metrics.to_dict()
+    assert serialized["milestone_counts"] == {
+        "large_deposits": 1,
+        "overdraft_rejections": 1,
+        "wallet_frozen": 1,
+    }
+    assert json.loads(json.dumps(serialized)) == serialized
+
+    summary = metrics.format_summary()
+    assert "    large_deposits: 1" in summary
+    assert "    overdraft_rejections: 1" in summary
+    assert "    wallet_frozen: 1" in summary
+
+    # Unreached declared milestones still initialize to 0 cleanly.
+    empty_with_extractor = MetricsAccumulator(milestone_extractor=extractor).build()
+    assert empty_with_extractor.milestone_counts == {
+        "large_deposits": 0,
+        "overdraft_rejections": 0,
+        "wallet_frozen": 0,
+    }

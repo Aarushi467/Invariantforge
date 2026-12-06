@@ -8,23 +8,25 @@ fingerprinting when transition tracking is disabled.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Hashable
+from collections.abc import Callable, Sequence
 from enum import StrEnum
 from typing import Any, Protocol, TypeVar
 
+from invariantforge.metrics import HistoryStep, StateFingerprint
 from invariantforge.models import SystemState
 from invariantforge.operations import (
+    CancelOrder,
     ChargePayment,
+    ConfirmOrder,
     IdempotentPaymentProcessor,
     Operation,
+    OperationOutcome,
     OperationResult,
     PaymentProcessor,
     RetryPayment,
     check_preconditions,
     execute_operation,
 )
-
-StateFingerprint = Hashable
 
 
 class Serializable(Protocol):
@@ -167,8 +169,57 @@ class EcommerceAdapter:
         ) or check_preconditions(state, operation) is not None
 
 
+ECOMMERCE_MILESTONES: tuple[str, ...] = (
+    "ambiguous_timeouts",
+    "confirmed_orders_cancelled",
+    "idempotent_replays",
+    "orders_confirmed",
+    "refunded_cancellations",
+)
+
+
+class EcommerceMilestoneExtractor:
+    """Extracts e-commerce order and payment lifecycle milestones from one run."""
+
+    @property
+    def milestone_names(self) -> tuple[str, ...]:
+        """Return the canonical sorted e-commerce lifecycle milestone keys."""
+        return ECOMMERCE_MILESTONES
+
+    def extract_milestones(
+        self,
+        history: Sequence[HistoryStep],
+    ) -> dict[str, int]:
+        """Compute per-run e-commerce milestone counts from a single instance's history."""
+        counts: dict[str, int] = {name: 0 for name in ECOMMERCE_MILESTONES}
+        confirmed_order_ids: set[str] = set()
+
+        for entry in history:
+            if not entry.result.executed:
+                continue
+
+            if isinstance(entry.operation, ConfirmOrder):
+                counts["orders_confirmed"] += 1
+                confirmed_order_ids.add(entry.operation.order_id)
+            elif isinstance(entry.operation, CancelOrder):
+                if entry.operation.order_id in confirmed_order_ids:
+                    counts["confirmed_orders_cancelled"] += 1
+                    confirmed_order_ids.discard(entry.operation.order_id)
+                if entry.result.details.get("refunded_payment_ids"):
+                    counts["refunded_cancellations"] += 1
+
+            if entry.result.outcome == OperationOutcome.AMBIGUOUS_TIMEOUT:
+                counts["ambiguous_timeouts"] += 1
+            elif entry.result.outcome == OperationOutcome.IDEMPOTENT_REPLAY:
+                counts["idempotent_replays"] += 1
+
+        return counts
+
+
 __all__ = [
+    "ECOMMERCE_MILESTONES",
     "EcommerceAdapter",
+    "EcommerceMilestoneExtractor",
     "GenericOutcome",
     "OperationResult",
     "Serializable",

@@ -11,17 +11,15 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-
-from invariantforge.models import OrderPaymentState, OrderStatus, SystemState
-from invariantforge.operations import (
-    CancelOrder,
-    ConfirmOrder,
-    OperationOutcome,
-)
 from typing import TYPE_CHECKING
+
+from invariantforge.adapter import EcommerceMilestoneExtractor
+from invariantforge.models import OrderPaymentState, OrderStatus, SystemState
 
 if TYPE_CHECKING:
     from invariantforge.engine import OperationHistoryEntry
+
+_ECOMMERCE_MILESTONE_EXTRACTOR = EcommerceMilestoneExtractor()
 
 
 @dataclass(frozen=True)
@@ -41,33 +39,18 @@ def summarize_run_coverage(
     real executed transitions count toward coverage.
     """
     op_counts: Counter[str] = Counter()
-    confirmed_order_ids: set[str] = set()
-    reached_milestones: set[str] = set()
-
     for entry in history:
-        if not entry.result.executed:
-            continue
+        if entry.result.executed:
+            op_counts[type(entry.operation).__name__] += 1
 
-        op_counts[type(entry.operation).__name__] += 1
-
-        if isinstance(entry.operation, ConfirmOrder):
-            reached_milestones.add("orders_confirmed")
-            confirmed_order_ids.add(entry.operation.order_id)
-        elif isinstance(entry.operation, CancelOrder):
-            if entry.operation.order_id in confirmed_order_ids:
-                reached_milestones.add("confirmed_orders_cancelled")
-                confirmed_order_ids.discard(entry.operation.order_id)
-            if entry.result.details.get("refunded_payment_ids"):
-                reached_milestones.add("refunded_cancellations")
-
-        if entry.result.outcome == OperationOutcome.AMBIGUOUS_TIMEOUT:
-            reached_milestones.add("ambiguous_timeouts")
-        elif entry.result.outcome == OperationOutcome.IDEMPOTENT_REPLAY:
-            reached_milestones.add("idempotent_replays")
+    milestone_counts = _ECOMMERCE_MILESTONE_EXTRACTOR.extract_milestones(history)
+    reached_milestones = frozenset(
+        name for name, count in milestone_counts.items() if count > 0
+    )
 
     return RunCoverageState(
         executed_operation_counts=dict(sorted(op_counts.items())),
-        reached_milestones=frozenset(reached_milestones),
+        reached_milestones=reached_milestones,
     )
 
 
