@@ -28,6 +28,21 @@ shrinks failing sequences into reproducible traces, and records passive
 exploration metrics so you can inspect what operations, outcomes, and lifecycle
 milestones were exercised.
 
+## Custom Domains
+
+InvariantForge's generic core (`adapter`, `metrics`, `runner`, and `engine`)
+can test custom stateful domains without importing the built-in e-commerce
+reference domain.
+
+- **Quickstart guide**: [docs/custom-domain-quickstart.md](docs/custom-domain-quickstart.md)
+- **Runnable Digital Wallet example**: [examples/wallet_domain.py](examples/wallet_domain.py)
+
+Run the custom-domain example from the repository root:
+
+```bash
+.venv/bin/python examples/wallet_domain.py
+```
+
 ## Architecture
 
 See [docs/architecture.md](docs/architecture.md) for a detailed design overview.
@@ -350,7 +365,7 @@ if result.metrics is not None:
 
 ## Current Limitations
 
-- Executes against an in-memory simulated Python model rather than real HTTP APIs or databases.
+- Executes against in-memory Python models rather than real HTTP APIs or databases.
 - Operations run sequentially; concurrent or interleaved execution is not yet implemented.
 - Faults (timeouts and payment failures) are simulated via explicit operation flags rather than live network fault injection.
-- Domain operations, invariants, and lifecycle milestones are defined specifically for this modeled e-commerce workflow.
+- The built-in CLI (`scenarios`, `run`, `replay`) and JSON artifact deserializer currently target the reference e-commerce scenarios; custom domains run programmatically via `InvariantEngine` and `invariantforge.runner.run_stateful_test()`.
