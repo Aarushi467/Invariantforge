@@ -8,6 +8,7 @@ from collections import Counter
 import pytest
 
 import invariantforge.engine as engine_module
+from invariantforge.adapter import ECOMMERCE_MILESTONES, EcommerceMilestoneExtractor
 from invariantforge.engine import (
     ExplorationMetrics,
     InvariantEngine,
@@ -19,6 +20,8 @@ from invariantforge.engine import (
     create_state_machine,
     run_stateful_test,
 )
+from invariantforge.guidance import summarize_run_coverage
+from invariantforge.metrics import MetricsAccumulator
 from invariantforge.models import Order, SystemState
 from invariantforge.operations import (
     CancelOrder,
@@ -988,3 +991,93 @@ def test_unique_transitions_by_operation_groups_deduplicates_and_separates_disti
         ]
     )
     assert expected_block in summary
+
+
+def test_ecommerce_milestone_extractor_unifies_metrics_and_guidance_and_supports_override() -> None:
+    extractor = EcommerceMilestoneExtractor()
+    assert extractor.milestone_names == ECOMMERCE_MILESTONES
+
+    history = [
+        OperationHistoryEntry(
+            step=1,
+            operation=ReserveInventory(order_id="ORD-1", sku="SKU-1", quantity=1),
+            result=OperationResult(
+                executed=True,
+                outcome=OperationOutcome.SUCCEEDED,
+                message="Reserved.",
+            ),
+        ),
+        OperationHistoryEntry(
+            step=2,
+            operation=ChargePayment(
+                order_id="ORD-1",
+                idempotency_key="key-1",
+                simulate_timeout=True,
+            ),
+            result=OperationResult(
+                executed=True,
+                outcome=OperationOutcome.AMBIGUOUS_TIMEOUT,
+                message="Timed out.",
+            ),
+        ),
+        OperationHistoryEntry(
+            step=3,
+            operation=RetryPayment(order_id="ORD-1"),
+            result=OperationResult(
+                executed=True,
+                outcome=OperationOutcome.IDEMPOTENT_REPLAY,
+                message="Replayed.",
+            ),
+        ),
+        OperationHistoryEntry(
+            step=4,
+            operation=ConfirmOrder(order_id="ORD-1"),
+            result=OperationResult(
+                executed=True,
+                outcome=OperationOutcome.SUCCEEDED,
+                message="Confirmed.",
+            ),
+        ),
+        OperationHistoryEntry(
+            step=5,
+            operation=CancelOrder(order_id="ORD-1"),
+            result=OperationResult(
+                executed=True,
+                outcome=OperationOutcome.SUCCEEDED,
+                message="Cancelled.",
+                details={"refunded_payment_ids": ["PAY-1"]},
+            ),
+        ),
+    ]
+
+    extracted = extractor.extract_milestones(history)
+    guidance_summary = summarize_run_coverage(history)
+    assert guidance_summary.reached_milestones == frozenset(
+        name for name, count in extracted.items() if count > 0
+    )
+
+    acc = MetricsAccumulator(milestone_extractor=extractor)
+    acc.record_history(history)
+    assert acc.build().milestone_counts == extracted
+
+    # Overriding milestone_extractor=None on run_stateful_test disables domain
+    # milestones while preserving all generic step and transition metrics.
+    base_cls = create_state_machine(
+        scenario_name="no_milestones_override",
+        initial_inventory={"SKU-1": 4},
+        payment_processor_factory=IdempotentPaymentProcessor,
+        max_orders=4,
+    )
+    generic_only = run_stateful_test(
+        base_cls,
+        max_examples=10,
+        stateful_step_count=10,
+        derandomize=True,
+        milestone_extractor=None,
+    )
+    assert generic_only.passed is True
+    assert generic_only.metrics is not None
+    assert generic_only.metrics.milestone_counts == {}
+    assert generic_only.metrics.executed_steps > 0
+    assert generic_only.metrics.unique_states >= 1
+    assert generic_only.metrics.unique_transitions >= 1
