@@ -17,13 +17,20 @@ execution and metrics**, and **scenario configuration** into distinct modules
 under `src/invariantforge/`:
 
 ```text
-models.py       -> Pure typed state dataclasses and enums (no test logic)
-operations.py   -> Command dataclasses, explicit preconditions, state transitions,
-                   and swappable PaymentProcessor implementations
-invariants.py   -> Standalone validation functions returning InvariantViolation | None
-engine.py       -> InvariantEngine (history, invariant loop, halt-on-failure,
-                   FailureReport), ExplorationMetrics + _MetricsAccumulator,
-                   and Hypothesis EcommerceStateMachine
+adapter.py      -> Generic SystemAdapter protocol, GenericOutcome, and built-in
+                   EcommerceAdapter / EcommerceMilestoneExtractor
+metrics.py      -> Domain-agnostic ExplorationMetrics, MetricsAccumulator,
+                   StateTransition, and MilestoneExtractor protocol
+runner.py       -> Domain-agnostic Hypothesis runner (InvariantStateMachine,
+                   run_stateful_test, StatefulTestResult, InvariantViolationError)
+models.py       -> Pure typed e-commerce state dataclasses and enums (no test logic)
+operations.py   -> E-commerce command dataclasses, explicit preconditions, state
+                   transitions, and swappable PaymentProcessor implementations
+invariants.py   -> Generic InvariantViolation / InvariantCheck types plus the
+                   5 built-in e-commerce business invariant checks
+engine.py       -> Generic InvariantEngine (history, invariant loop,
+                   halt-on-failure, FailureReport) plus e-commerce state machines
+                   and compatibility run_stateful_test wrapper
 scenarios.py    -> Named ScenarioConfig presets, engine/state-machine builders,
                    and deterministic replay helpers
 ```
@@ -140,11 +147,45 @@ check_all_invariants(state, invariants)
                          raise InvariantViolationError (if requested)
 ```
 
-### Hypothesis Stateful Exploration
+### Generic Stateful Runner Boundary (`runner.py`)
 
-`EcommerceStateMachine` subclasses `hypothesis.stateful.RuleBasedStateMachine`
-and drives `InvariantEngine` directly using **state-aware eligible-target
-selection** (it does not use a flat `Bundle("orders")` or `assume()`):
+`src/invariantforge/runner.py` isolates Hypothesis stateful orchestration from
+all domain-specific code (importing only the standard library, Hypothesis, and
+`invariantforge.metrics`):
+
+- **`InvariantStateMachine`** subclasses `hypothesis.stateful.RuleBasedStateMachine`
+  and provides the reusable engine lifecycle:
+  - Subclasses implement `create_engine()` to return a fresh `InvariantEngine`
+    configured with their own `SystemAdapter`, initial state, and invariants.
+  - Subclasses define domain-specific Hypothesis `@rule` / `@precondition`
+    methods that call `self.execute(operation)` (or
+    `self.engine.execute(operation, raise_on_violation=True)`).
+  - Automatic `@invariant()` verification (`check_all_invariants_hold()`)
+    delegates to `self.engine.assert_invariants()`, which snapshots state
+    exclusively through `self.engine.adapter.snapshot(self.engine.state)`.
+  - `teardown()` automatically records observed state fingerprints and
+    transitions into the runner's `MetricsAccumulator`.
+  - An optional `milestone_extractor` class attribute (default `None`) lets
+    domains plug in a `MilestoneExtractor` without touching core metrics.
+- **`runner.run_stateful_test(state_machine_cls, ...)`** runs any
+  `InvariantStateMachine` (or plain `RuleBasedStateMachine` exposing
+  `self.engine`) with configurable `max_examples`, `stateful_step_count`,
+  `seed`, `derandomize`, `raise_on_violation`, and optional
+  `milestone_extractor` override, returning a `StatefulTestResult` with passive
+  `ExplorationMetrics` and any shrunk `FailureReport`.
+- **`engine.run_stateful_test(...)`** preserves backward compatibility for
+  existing callers: it handles e-commerce-only `coverage_guided` /
+  `enable_negative_probes` machine upgrades for `_BaseEcommerceStateMachine`
+  subclasses (rejecting those flags cleanly for custom domains) and delegates
+  all execution to `runner.run_stateful_test(...)`.
+
+### Hypothesis Stateful Exploration (E-Commerce Reference Domain)
+
+`_BaseEcommerceStateMachine` subclasses `InvariantStateMachine` (inheriting
+engine lifecycle, transition-coverage teardown, and `@invariant()` checking),
+and `EcommerceStateMachine` drives `InvariantEngine` directly using
+**state-aware eligible-target selection** (it does not use a flat
+`Bundle("orders")` or `assume()`):
 
 - Six `@rule` methods dispatch typed operations (`ReserveInventory`,
   `ReleaseInventory`, `ChargePayment`, `RetryPayment`, `ConfirmOrder`,
