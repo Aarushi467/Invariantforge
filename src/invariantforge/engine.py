@@ -17,7 +17,7 @@ import json
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Generic, cast
 
 from hypothesis import HealthCheck, seed as hypothesis_seed
 from hypothesis import settings as hypothesis_settings
@@ -30,6 +30,15 @@ from hypothesis.stateful import (
     run_state_machine_as_test,
 )
 
+from invariantforge.adapter import (
+    EcommerceAdapter,
+    GenericOutcome,
+    OpT,
+    StateFingerprint,
+    StateT,
+    SystemAdapter,
+    _state_fingerprint,
+)
 from invariantforge.guidance import (
     prioritize_targets,
     rank_eligible_operations,
@@ -59,8 +68,6 @@ from invariantforge.operations import (
     ReleaseInventory,
     ReserveInventory,
     RetryPayment,
-    check_preconditions,
-    execute_operation,
 )
 from invariantforge.probes import (
     ProbeGenerationError,
@@ -70,11 +77,11 @@ from invariantforge.probes import (
 
 
 @dataclass(frozen=True)
-class OperationHistoryEntry:
+class OperationHistoryEntry(Generic[OpT]):
     """Single recorded step in an engine execution trace."""
 
     step: int
-    operation: Operation
+    operation: OpT
     result: OperationResult
 
     def to_dict(self) -> dict[str, Any]:
@@ -87,17 +94,17 @@ class OperationHistoryEntry:
 
 
 @dataclass(frozen=True)
-class FailureReport:
+class FailureReport(Generic[StateT, OpT]):
     """Structured failure report produced when an invariant is violated."""
 
     scenario_name: str
     violated_invariant: InvariantViolation
     all_violations: tuple[InvariantViolation, ...]
-    operation_history: tuple[OperationHistoryEntry, ...]
-    final_state: SystemState
+    operation_history: tuple[OperationHistoryEntry[OpT], ...]
+    final_state: StateT
 
     @property
-    def operation_sequence(self) -> tuple[Operation, ...]:
+    def operation_sequence(self) -> tuple[OpT, ...]:
         """Return the exact sequence of operations leading to the violation."""
         return tuple(entry.operation for entry in self.operation_history)
 
@@ -139,14 +146,14 @@ class FailureReport:
 
 
 @dataclass(frozen=True)
-class ExecutionReport:
+class ExecutionReport(Generic[StateT, OpT]):
     """Outcome of running a fixed sequence of operations through ``InvariantEngine``."""
 
     passed: bool
     steps_executed: int
-    operation_history: tuple[OperationHistoryEntry, ...]
-    final_state: SystemState
-    failure: FailureReport | None = None
+    operation_history: tuple[OperationHistoryEntry[OpT], ...]
+    final_state: StateT
+    failure: FailureReport[StateT, OpT] | None = None
 
 
 _TRACKED_MILESTONES: tuple[str, ...] = (
@@ -163,8 +170,8 @@ class StateTransition:
     """Recorded state-changing transition observed by ``InvariantEngine``."""
 
     operation_name: str
-    before_state: tuple[Any, ...]
-    after_state: tuple[Any, ...]
+    before_state: StateFingerprint
+    after_state: StateFingerprint
 
 
 @dataclass(frozen=True)
@@ -282,13 +289,13 @@ class _MetricsAccumulator:
         self._milestone_counts: dict[str, int] = {
             name: 0 for name in _TRACKED_MILESTONES
         }
-        self._unique_states: set[tuple[Any, ...]] = set()
+        self._unique_states: set[StateFingerprint] = set()
         self._unique_transitions: set[StateTransition] = set()
         self._state_changing_steps: int = 0
 
     def record_transitions(
         self,
-        observed_states: Iterable[tuple[Any, ...]],
+        observed_states: Iterable[StateFingerprint],
         observed_transitions: Sequence[StateTransition],
     ) -> None:
         """Aggregate observed state fingerprints and transitions from one instance."""
@@ -298,9 +305,9 @@ class _MetricsAccumulator:
 
     def record_history(
         self,
-        history: Sequence[OperationHistoryEntry],
+        history: Sequence[OperationHistoryEntry[Any]],
         *,
-        observed_states: Iterable[tuple[Any, ...]] = (),
+        observed_states: Iterable[StateFingerprint] = (),
         observed_transitions: Sequence[StateTransition] = (),
     ) -> None:
         """Record all entries and transition coverage from one state-machine instance."""
@@ -314,7 +321,7 @@ class _MetricsAccumulator:
 
             if entry.result.executed:
                 self._executed_steps += 1
-            if entry.result.outcome == OperationOutcome.PRECONDITION_FAILED:
+            if entry.result.outcome.value == GenericOutcome.PRECONDITION_FAILED.value:
                 self._precondition_failed_steps += 1
             elif not entry.result.executed:
                 self._other_rejected_steps += 1
@@ -389,85 +396,68 @@ class InvariantViolationError(AssertionError):
         super().__init__(report.format_report())
 
 
-def _state_fingerprint(state: SystemState) -> tuple[Any, ...]:
-    """Return a lightweight immutable fingerprint of ``SystemState``.
+class InvariantEngine(Generic[StateT, OpT]):
+    """Executes operations, records history, and checks invariants after every step.
 
-    Captures every field of ``SystemState`` (including internal sequence
-    counters) without using ``copy.deepcopy``.
+    Delegates domain-specific snapshotting, operation execution, fingerprinting,
+    and rejection hints through a ``SystemAdapter``. When ``adapter`` is omitted,
+    defaults to ``EcommerceAdapter`` for backward compatibility with existing
+    e-commerce callers.
     """
-    return (
-        tuple(sorted(state.inventory.items())),
-        tuple(
-            (
-                order_id,
-                order.order_id,
-                order.sku,
-                order.quantity,
-                order.amount_cents,
-                order.status,
-                order.confirmed,
-                order.reservation_id,
-                order.payment_id,
-                order.payment_state,
-                order.pending_idempotency_key,
-            )
-            for order_id, order in sorted(state.orders.items())
-        ),
-        tuple(
-            (
-                res_id,
-                res.reservation_id,
-                res.order_id,
-                res.sku,
-                res.quantity,
-                res.status,
-            )
-            for res_id, res in sorted(state.reservations.items())
-        ),
-        tuple(
-            (
-                payment.payment_id,
-                payment.order_id,
-                payment.amount_cents,
-                payment.idempotency_key,
-                payment.status,
-                payment.attempt,
-            )
-            for payment in state.payments
-        ),
-        tuple(sorted(state.idempotency_keys.items())),
-        state._reservation_seq,
-        state._payment_seq,
-    )
-
-
-class InvariantEngine:
-    """Executes operations, records history, and checks invariants after every step."""
 
     def __init__(
         self,
-        initial_state: SystemState,
+        initial_state: StateT,
         payment_processor: PaymentProcessor | None = None,
         *,
-        invariants: Sequence[InvariantCheck] = DEFAULT_INVARIANTS,
+        invariants: Sequence[InvariantCheck[StateT]] | None = None,
         scenario_name: str = "default",
         track_transitions: bool = False,
+        adapter: SystemAdapter[StateT, OpT] | None = None,
     ) -> None:
-        self.state: SystemState = initial_state.snapshot()
-        self.payment_processor: PaymentProcessor = (
-            payment_processor
-            if payment_processor is not None
-            else IdempotentPaymentProcessor()
-        )
-        self.invariants: tuple[InvariantCheck, ...] = tuple(invariants)
+        if adapter is not None:
+            if payment_processor is not None:
+                raise ValueError(
+                    "Cannot specify payment_processor when a custom adapter is provided."
+                )
+            self.adapter: SystemAdapter[StateT, OpT] = adapter
+            self.payment_processor: PaymentProcessor | None = (
+                adapter.payment_processor
+                if isinstance(adapter, EcommerceAdapter)
+                else None
+            )
+            self.invariants: tuple[InvariantCheck[StateT], ...] = (
+                tuple(invariants) if invariants is not None else ()
+            )
+        else:
+            resolved_processor = (
+                payment_processor
+                if payment_processor is not None
+                else IdempotentPaymentProcessor()
+            )
+            self.payment_processor = resolved_processor
+            self.adapter = cast(
+                SystemAdapter[StateT, OpT],
+                EcommerceAdapter(
+                    payment_processor=resolved_processor,
+                    fingerprint_fn=_state_fingerprint,
+                ),
+            )
+            self.invariants = (
+                tuple(invariants)
+                if invariants is not None
+                else cast(tuple[InvariantCheck[StateT], ...], DEFAULT_INVARIANTS)
+            )
+
+        self.state: StateT = self.adapter.snapshot(initial_state)
         self.scenario_name: str = scenario_name
         self.track_transitions: bool = track_transitions
-        self.history: list[OperationHistoryEntry] = []
-        self.observed_states: set[tuple[Any, ...]] = (
-            {_state_fingerprint(self.state)} if track_transitions else set()
+        self.history: list[OperationHistoryEntry[OpT]] = []
+        self.observed_states: set[StateFingerprint] = (
+            {self.adapter.fingerprint(self.state)} if track_transitions else set()
         )
         self.observed_transitions: list[StateTransition] = []
-        self.failure_report: FailureReport | None = None
+        self.failure_report: FailureReport[StateT, OpT] | None = None
 
     @property
     def has_failed(self) -> bool:
@@ -480,18 +470,17 @@ class InvariantEngine:
 
     def execute(
         self,
-        operation: Operation,
+        operation: OpT,
         *,
         raise_on_violation: bool = False,
-    ) -> OperationHistoryEntry:
+    ) -> OperationHistoryEntry[OpT]:
         """Execute a single operation, record history, and validate invariants.
 
-        Enforces that **every** rejected operation (``result.executed is False``),
-        whether rejected by ``check_preconditions`` or by a ``PaymentProcessor``,
-        leaves ``self.state`` completely unchanged. Uses a lightweight immutable
-        fingerprint instead of ``copy.deepcopy`` and skips fingerprinting on
-        non-payment operations whose preconditions pass when transition tracking
-        is disabled.
+        Enforces that **every** rejected operation (``result.executed is False``)
+        leaves ``self.state`` completely unchanged. Uses the adapter's
+        lightweight immutable fingerprint instead of ``copy.deepcopy`` and skips
+        fingerprinting when transition tracking is disabled and
+        ``adapter.may_reject(...)`` is ``False``.
 
         Raises ``RuntimeError`` if called after the engine has already stopped
         due to an earlier invariant violation.
@@ -502,16 +491,14 @@ class InvariantEngine:
                 f"{self.failure_report.violated_invariant.invariant_name!r}."
             )
 
-        may_reject = isinstance(
-            operation, (ChargePayment, RetryPayment)
-        ) or check_preconditions(self.state, operation) is not None
+        may_reject = self.adapter.may_reject(self.state, operation)
         fingerprint_before = (
-            _state_fingerprint(self.state)
+            self.adapter.fingerprint(self.state)
             if (self.track_transitions or may_reject)
             else None
         )
 
-        result = execute_operation(self.state, operation, self.payment_processor)
+        result = self.adapter.execute(self.state, operation)
         entry = OperationHistoryEntry(
             step=len(self.history) + 1,
             operation=operation,
@@ -520,7 +507,7 @@ class InvariantEngine:
         self.history.append(entry)
 
         fingerprint_after = (
-            _state_fingerprint(self.state)
+            self.adapter.fingerprint(self.state)
             if (
                 self.track_transitions
                 or (not result.executed and fingerprint_before is not None)
@@ -573,7 +560,7 @@ class InvariantEngine:
                 violated_invariant=violations[0],
                 all_violations=tuple(violations),
                 operation_history=tuple(self.history),
-                final_state=self.state.snapshot(),
+                final_state=self.adapter.snapshot(self.state),
             )
             self.failure_report = report
             if raise_on_violation:
@@ -583,10 +570,10 @@ class InvariantEngine:
 
     def run_sequence(
         self,
-        operations: Iterable[Operation],
+        operations: Iterable[OpT],
         *,
         raise_on_violation: bool = False,
-    ) -> ExecutionReport:
+    ) -> ExecutionReport[StateT, OpT]:
         """Execute operations sequentially, stopping immediately on first violation."""
         for operation in operations:
             self.execute(operation, raise_on_violation=raise_on_violation)
@@ -597,7 +584,7 @@ class InvariantEngine:
             passed=self.failure_report is None,
             steps_executed=len(self.history),
             operation_history=tuple(self.history),
-            final_state=self.state.snapshot(),
+            final_state=self.adapter.snapshot(self.state),
             failure=self.failure_report,
         )
 

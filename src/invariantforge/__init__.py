@@ -1,5 +1,12 @@
 """InvariantForge: stateful API correctness testing engine (Milestone 1)."""
 
+from invariantforge.adapter import (
+    EcommerceAdapter,
+    GenericOutcome,
+    Serializable,
+    StateFingerprint,
+    SystemAdapter,
+)
 from invariantforge.artifacts import (
     FAILURE_ARTIFACT_SCHEMA_VERSION,
     FailureArtifact,
@@ -92,12 +99,14 @@ __all__ = [
     "ConfirmOrder",
     "CoverageGuidedStateMachine",
     "DEFAULT_INVARIANTS",
+    "EcommerceAdapter",
     "EcommerceStateMachine",
     "ExecutionReport",
     "ExplorationMetrics",
     "FAILURE_ARTIFACT_SCHEMA_VERSION",
     "FailureArtifact",
     "FailureReport",
+    "GenericOutcome",
     "IdempotentPaymentProcessor",
     "InvariantCheck",
     "InvariantEngine",
@@ -123,8 +132,11 @@ __all__ = [
     "RetryPayment",
     "RunCoverageState",
     "ScenarioConfig",
+    "Serializable",
+    "StateFingerprint",
     "StateTransition",
     "StatefulTestResult",
+    "SystemAdapter",
     "SystemState",
     "buggy_timeout_payment_scenario",
     "build_negative_probe_candidates",
