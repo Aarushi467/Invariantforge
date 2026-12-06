@@ -18,15 +18,11 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, Generic, cast
 
-from hypothesis import HealthCheck, seed as hypothesis_seed
-from hypothesis import settings as hypothesis_settings
 from hypothesis import strategies as st
 from hypothesis.stateful import (
     RuleBasedStateMachine,
-    invariant,
     precondition,
     rule,
-    run_state_machine_as_test,
 )
 
 from invariantforge.adapter import (
@@ -54,6 +50,14 @@ from invariantforge.metrics import (
     MetricsAccumulator,
     MilestoneExtractor,
     StateTransition,
+)
+from invariantforge.runner import (
+    InvariantStateMachine,
+    InvariantViolationError,
+    StatefulEngineProtocol,
+    StatefulTestResult,
+    _UNSET,
+    run_stateful_test as _run_generic_stateful_test,
 )
 from invariantforge.models import (
     Order,
@@ -163,7 +167,6 @@ class ExecutionReport(Generic[StateT, OpT]):
 
 _TRACKED_MILESTONES: tuple[str, ...] = ECOMMERCE_MILESTONES
 _DEFAULT_ECOMMERCE_MILESTONE_EXTRACTOR = EcommerceMilestoneExtractor()
-_UNSET: Any = object()
 
 
 class _MetricsAccumulator(MetricsAccumulator):
@@ -185,32 +188,6 @@ class _MetricsAccumulator(MetricsAccumulator):
             else milestone_extractor
         )
         super().__init__(milestone_extractor=resolved)
-
-
-@dataclass(frozen=True)
-class StatefulTestResult:
-    """Outcome of a Hypothesis stateful exploration run.
-
-    When present, ``metrics`` aggregates activity and milestone counts across
-    all state-machine instances observed during the Hypothesis run (including
-    exploration, shrinking, and counterexample replay instances).
-    """
-
-    scenario_name: str
-    passed: bool
-    failure_report: FailureReport | None = None
-    metrics: ExplorationMetrics | None = None
-    seed: int | None = None
-    max_examples: int | None = None
-    stateful_step_count: int | None = None
-
-
-class InvariantViolationError(AssertionError):
-    """Exception raised when an invariant check fails during execution."""
-
-    def __init__(self, report: FailureReport) -> None:
-        self.report = report
-        super().__init__(report.format_report())
 
 
 class InvariantEngine(Generic[StateT, OpT]):
@@ -284,6 +261,28 @@ class InvariantEngine(Generic[StateT, OpT]):
     def check_invariants(self) -> list[InvariantViolation]:
         """Run all configured invariant checks against the current state."""
         return check_all_invariants(self.state, self.invariants)
+
+    def assert_invariants(self) -> None:
+        """Verify invariants hold on the current state, raising on failure.
+
+        If the engine has already halted due to an earlier violation, re-raises
+        that recorded ``FailureReport``. Otherwise evaluates all configured
+        invariants and, if any fail, snapshots state through ``self.adapter``,
+        records ``self.failure_report``, and raises ``InvariantViolationError``.
+        """
+        if self.failure_report is not None:
+            raise InvariantViolationError(self.failure_report)
+        violations = self.check_invariants()
+        if violations:
+            report = FailureReport(
+                scenario_name=self.scenario_name,
+                violated_invariant=violations[0],
+                all_violations=tuple(violations),
+                operation_history=tuple(self.history),
+                final_state=self.adapter.snapshot(self.state),
+            )
+            self.failure_report = report
+            raise InvariantViolationError(report)
 
     def execute(
         self,
@@ -406,12 +405,14 @@ class InvariantEngine(Generic[StateT, OpT]):
         )
 
 
-class _BaseEcommerceStateMachine(RuleBasedStateMachine):
-    """Shared state-machine base holding eligibility logic and invariant checks.
+class _BaseEcommerceStateMachine(InvariantStateMachine):
+    """Shared e-commerce state-machine base holding eligibility logic and helpers.
 
-    Defines no ``@rule`` methods itself so ``EcommerceStateMachine`` (6 rules)
-    and ``CoverageGuidedStateMachine`` (1 guided dispatcher rule) share the
-    exact same eligibility rules without activating conflicting rulesets.
+    Inherits generic engine lifecycle, transition-coverage teardown, and
+    ``@invariant()`` validation from ``InvariantStateMachine``. Defines no
+    ``@rule`` methods itself so ``EcommerceStateMachine`` (6 rules) and
+    ``CoverageGuidedStateMachine`` (1 guided dispatcher rule) share the exact
+    same eligibility rules without activating conflicting rulesets.
     """
 
     initial_inventory: dict[str, int] = {"SKU-WIDGET": 5, "SKU-GADGET": 5}
@@ -424,32 +425,24 @@ class _BaseEcommerceStateMachine(RuleBasedStateMachine):
     allow_failures: bool = True
     max_orders: int = 8
     milestone_extractor: MilestoneExtractor | None = _DEFAULT_ECOMMERCE_MILESTONE_EXTRACTOR
-    _metrics_accumulator: MetricsAccumulator | None = None
+    engine: InvariantEngine[SystemState, Operation]
 
     def __init__(self) -> None:
-        super().__init__()
         self._order_counter = 0
         self._key_counter = 0
         self._skus = tuple(sorted(self.initial_inventory.keys()))
         if not self._skus:
             raise ValueError("initial_inventory must contain at least one SKU.")
-        self.engine = InvariantEngine(
+        super().__init__()
+
+    def create_engine(self) -> InvariantEngine[SystemState, Operation]:
+        return InvariantEngine(
             initial_state=SystemState(inventory=dict(self.initial_inventory)),
             payment_processor=self.payment_processor_factory(),
             invariants=self.invariant_checks,
             scenario_name=self.scenario_name,
             track_transitions=True,
         )
-
-    def teardown(self) -> None:
-        try:
-            if self._metrics_accumulator is not None:
-                self._metrics_accumulator.record_transitions(
-                    self.engine.observed_states,
-                    self.engine.observed_transitions,
-                )
-        finally:
-            super().teardown()
 
     def _has_active_reservation(self, order: Order) -> bool:
         if order.reservation_id is None:
@@ -686,23 +679,6 @@ class _BaseEcommerceStateMachine(RuleBasedStateMachine):
                 f"Negative probe unexpectedly executed: {probe_op!r}."
             )
         return entry
-
-    @invariant()
-    def check_all_invariants_hold(self) -> None:
-        """Verify invariants remain valid across every state-machine transition."""
-        if self.engine.failure_report is not None:
-            raise InvariantViolationError(self.engine.failure_report)
-        violations = self.engine.check_invariants()
-        if violations:
-            report = FailureReport(
-                scenario_name=self.scenario_name,
-                violated_invariant=violations[0],
-                all_violations=tuple(violations),
-                operation_history=tuple(self.engine.history),
-                final_state=self.engine.state.snapshot(),
-            )
-            self.engine.failure_report = report
-            raise InvariantViolationError(report)
 
 
 class EcommerceStateMachine(_BaseEcommerceStateMachine):
@@ -1007,20 +983,8 @@ def create_state_machine(
     return ConfiguredEcommerceStateMachine
 
 
-def _extract_invariant_error(exc: BaseException) -> InvariantViolationError | None:
-    """Recursively locate an ``InvariantViolationError`` (including in ExceptionGroups)."""
-    if isinstance(exc, InvariantViolationError):
-        return exc
-    if isinstance(exc, BaseExceptionGroup):
-        for sub_exc in exc.exceptions:
-            found = _extract_invariant_error(sub_exc)
-            if found is not None:
-                return found
-    return None
-
-
 def run_stateful_test(
-    state_machine_cls: type[_BaseEcommerceStateMachine],
+    state_machine_cls: type[RuleBasedStateMachine],
     *,
     max_examples: int = 60,
     stateful_step_count: int = 25,
@@ -1033,108 +997,60 @@ def run_stateful_test(
 ) -> StatefulTestResult:
     """Execute a Hypothesis stateful test run and return a structured result.
 
-    When Hypothesis detects an ``InvariantViolationError``, it shrinks the
-    failing sequence to a minimal counterexample before re-raising. This helper
-    captures that shrunk ``FailureReport`` unless ``raise_on_violation=True``.
-
-    When ``seed`` is provided (an integer), it seeds Hypothesis's PRNG for this
-    run via ``@hypothesis.seed(seed)`` on an ephemeral state-machine subclass,
-    overriding ``derandomize`` for that invocation without mutating global
-    Hypothesis state.
+    Accepts any ``InvariantStateMachine`` or ``RuleBasedStateMachine`` subclass
+    exposing ``self.engine``. For built-in e-commerce state machines
+    (``_BaseEcommerceStateMachine`` subclasses), ``coverage_guided`` and
+    ``enable_negative_probes`` automatically upgrade the machine variant before
+    delegating to the domain-agnostic ``invariantforge.runner.run_stateful_test``.
     """
-    if isinstance(max_examples, bool) or not isinstance(max_examples, int) or max_examples < 1:
-        raise ValueError(f"max_examples must be an integer >= 1, got {max_examples!r}.")
-    if (
-        isinstance(stateful_step_count, bool)
-        or not isinstance(stateful_step_count, int)
-        or stateful_step_count < 1
+    if not (
+        isinstance(state_machine_cls, type)
+        and issubclass(state_machine_cls, RuleBasedStateMachine)
     ):
+        raise TypeError(
+            "state_machine_cls must be a RuleBasedStateMachine subclass, "
+            f"got {state_machine_cls!r}."
+        )
+
+    effective_cls: type[RuleBasedStateMachine] = state_machine_cls
+    if issubclass(state_machine_cls, _BaseEcommerceStateMachine):
+        is_guided_cls = issubclass(
+            state_machine_cls,
+            (CoverageGuidedStateMachine, ProbingCoverageGuidedStateMachine),
+        )
+        is_probing_cls = issubclass(
+            state_machine_cls,
+            (ProbingEcommerceStateMachine, ProbingCoverageGuidedStateMachine),
+        )
+        want_guided = coverage_guided or is_guided_cls
+        want_probing = enable_negative_probes or is_probing_cls
+
+        if want_guided != is_guided_cls or want_probing != is_probing_cls:
+            effective_cls = create_state_machine(
+                scenario_name=state_machine_cls.scenario_name,
+                initial_inventory=state_machine_cls.initial_inventory,
+                payment_processor_factory=state_machine_cls.payment_processor_factory,
+                invariants=state_machine_cls.invariant_checks,
+                allow_timeouts=state_machine_cls.allow_timeouts,
+                allow_failures=state_machine_cls.allow_failures,
+                max_orders=state_machine_cls.max_orders,
+                coverage_guided=want_guided,
+                enable_negative_probes=want_probing,
+            )
+    elif coverage_guided or enable_negative_probes:
         raise ValueError(
-            f"stateful_step_count must be an integer >= 1, got {stateful_step_count!r}."
-        )
-    if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int)):
-        raise ValueError(f"seed must be an integer or None, got {seed!r}.")
-
-    is_guided_cls = issubclass(
-        state_machine_cls,
-        (CoverageGuidedStateMachine, ProbingCoverageGuidedStateMachine),
-    )
-    is_probing_cls = issubclass(
-        state_machine_cls,
-        (ProbingEcommerceStateMachine, ProbingCoverageGuidedStateMachine),
-    )
-    want_guided = coverage_guided or is_guided_cls
-    want_probing = enable_negative_probes or is_probing_cls
-
-    effective_cls = state_machine_cls
-    if want_guided != is_guided_cls or want_probing != is_probing_cls:
-        effective_cls = create_state_machine(
-            scenario_name=state_machine_cls.scenario_name,
-            initial_inventory=state_machine_cls.initial_inventory,
-            payment_processor_factory=state_machine_cls.payment_processor_factory,
-            invariants=state_machine_cls.invariant_checks,
-            allow_timeouts=state_machine_cls.allow_timeouts,
-            allow_failures=state_machine_cls.allow_failures,
-            max_orders=state_machine_cls.max_orders,
-            coverage_guided=want_guided,
-            enable_negative_probes=want_probing,
+            "coverage_guided and enable_negative_probes machine upgrades are only "
+            "supported for built-in e-commerce state machines; custom domains "
+            "should implement guidance or probing inside their own "
+            "InvariantStateMachine subclass."
         )
 
-    test_settings = hypothesis_settings(
+    return _run_generic_stateful_test(
+        effective_cls,
         max_examples=max_examples,
         stateful_step_count=stateful_step_count,
         derandomize=derandomize,
-        database=None,
-        deadline=None,
-        suppress_health_check=[HealthCheck.too_slow],
-    )
-    resolved_milestone_extractor: MilestoneExtractor | None = (
-        getattr(effective_cls, "milestone_extractor", None)
-        if milestone_extractor is _UNSET
-        else milestone_extractor
-    )
-    accumulator = MetricsAccumulator(milestone_extractor=resolved_milestone_extractor)
-
-    class MetricsCollectingStateMachine(effective_cls):  # type: ignore[valid-type, misc]
-        def teardown(self) -> None:
-            try:
-                accumulator.record_history(self.engine.history)
-            finally:
-                super().teardown()
-
-    MetricsCollectingStateMachine.__name__ = effective_cls.__name__
-    MetricsCollectingStateMachine._metrics_accumulator = accumulator
-    machine_to_run: type[_BaseEcommerceStateMachine] = MetricsCollectingStateMachine
-    if seed is not None:
-        machine_to_run = hypothesis_seed(seed)(MetricsCollectingStateMachine)
-
-    try:
-        run_state_machine_as_test(
-            machine_to_run,
-            settings=test_settings,
-        )
-    except BaseException as exc:
-        violation_error = _extract_invariant_error(exc)
-        if violation_error is None:
-            raise
-        if raise_on_violation:
-            raise violation_error from exc
-        return StatefulTestResult(
-            scenario_name=effective_cls.scenario_name,
-            passed=False,
-            failure_report=violation_error.report,
-            metrics=accumulator.build(),
-            seed=seed,
-            max_examples=max_examples,
-            stateful_step_count=stateful_step_count,
-        )
-
-    return StatefulTestResult(
-        scenario_name=effective_cls.scenario_name,
-        passed=True,
-        failure_report=None,
-        metrics=accumulator.build(),
         seed=seed,
-        max_examples=max_examples,
-        stateful_step_count=stateful_step_count,
+        raise_on_violation=raise_on_violation,
+        milestone_extractor=milestone_extractor,
     )
