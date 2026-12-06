@@ -35,12 +35,14 @@ can test custom stateful domains without importing the built-in e-commerce
 reference domain.
 
 - **Quickstart guide**: [docs/custom-domain-quickstart.md](docs/custom-domain-quickstart.md)
-- **Runnable Digital Wallet example**: [examples/wallet_domain.py](examples/wallet_domain.py)
+- **Runnable Digital Wallet example (in-memory)**: [examples/wallet_domain.py](examples/wallet_domain.py)
+- **HTTP API integration guide & runnable example**: [docs/http-api-integration.md](docs/http-api-integration.md), [examples/http_api_domain.py](examples/http_api_domain.py)
 
-Run the custom-domain example from the repository root:
+Run the custom-domain examples from the repository root:
 
 ```bash
 .venv/bin/python examples/wallet_domain.py
+.venv/bin/python examples/http_api_domain.py
 ```
 
 ## Architecture
@@ -365,7 +367,7 @@ if result.metrics is not None:
 
 ## Current Limitations
 
-- Executes against in-memory Python models rather than real HTTP APIs or databases.
+- Built-in CLI scenarios run against in-memory Python models (a local loopback HTTP API reference integration is provided in `examples/http_api_domain.py`; authentication, external databases, and live fault proxies are not built in).
 - Operations run sequentially; concurrent or interleaved execution is not yet implemented.
 - Faults (timeouts and payment failures) are simulated via explicit operation flags rather than live network fault injection.
 - The built-in CLI (`scenarios`, `run`, `replay`) and JSON artifact deserializer currently target the reference e-commerce scenarios; custom domains run programmatically via `InvariantEngine` and `invariantforge.runner.run_stateful_test()`.
