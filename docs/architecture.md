@@ -17,28 +17,46 @@ execution and metrics**, and **scenario configuration** into distinct modules
 under `src/invariantforge/`:
 
 ```text
-adapter.py      -> Generic SystemAdapter protocol, GenericOutcome, and built-in
-                   EcommerceAdapter / EcommerceMilestoneExtractor
-metrics.py      -> Domain-agnostic ExplorationMetrics, MetricsAccumulator,
-                   StateTransition, and MilestoneExtractor protocol
-runner.py       -> Domain-agnostic Hypothesis runner (InvariantStateMachine,
-                   run_stateful_test, StatefulTestResult, InvariantViolationError)
-models.py       -> Pure typed e-commerce state dataclasses and enums (no test logic)
-operations.py   -> E-commerce command dataclasses, explicit preconditions, state
-                   transitions, and swappable PaymentProcessor implementations
-invariants.py   -> Generic InvariantViolation / InvariantCheck types plus the
-                   5 built-in e-commerce business invariant checks
-engine.py       -> Generic InvariantEngine (history, invariant loop,
-                   halt-on-failure, FailureReport) plus e-commerce state machines
-                   and compatibility run_stateful_test wrapper
-scenarios.py    -> Named ScenarioConfig presets, engine/state-machine builders,
-                   and deterministic replay helpers
+Generic Core (zero top-level e-commerce imports):
+  metrics.py   -> Domain-agnostic ExplorationMetrics, MetricsAccumulator,
+                  StateTransition, and MilestoneExtractor protocol
+  adapter.py   -> Generic SystemAdapter protocol, GenericOutcome, OperationResult,
+                  InvariantViolation, InvariantCheck, and evaluate_invariants
+  runner.py    -> Domain-agnostic Hypothesis runner (InvariantStateMachine,
+                  run_stateful_test, StatefulTestResult, InvariantViolationError)
+  engine.py    -> Generic InvariantEngine (history, invariant loop,
+                  halt-on-failure, FailureReport) and run_stateful_test entry point
+  __init__.py  -> Eagerly exports the generic core; lazily exposes legacy
+                  e-commerce and artifact symbols via PEP 562 __getattr__
+
+E-Commerce Reference Domain:
+  domains/ecommerce/
+    __init__.py      -> Cohesive reference-domain public entry point
+    adapter.py       -> EcommerceAdapter, _state_fingerprint, ECOMMERCE_MILESTONES,
+                        and EcommerceMilestoneExtractor
+    state_machine.py -> _BaseEcommerceStateMachine, EcommerceStateMachine,
+                        CoverageGuidedStateMachine, Probing* variants,
+                        create_state_machine, and upgrade resolution
+  models.py          -> Pure typed e-commerce state dataclasses and enums
+  operations.py      -> E-commerce commands, preconditions, deserializer, and
+                        PaymentProcessor implementations (re-exports OperationResult)
+  invariants.py      -> 5 e-commerce business invariant checks and DEFAULT_INVARIANTS
+                        (re-exports InvariantViolation / InvariantCheck)
+  guidance.py        -> Deterministic within-run e-commerce coverage guidance
+  probes.py          -> Targeted e-commerce negative-path probe builder
+  scenarios.py       -> Named ScenarioConfig presets and replay helpers
+
+CLI & Artifacts:
+  artifacts.py       -> Versioned ("1.0") JSON failure artifacts and replay helpers
+  cli.py             -> invariantforge scenarios | run | replay CLI
 ```
 
-This separation ensures that system logic does not depend on Hypothesis or
-pytest, invariant checks inspect state purely as external observers, and
-exploration metrics are collected passively from recorded histories without
-altering execution or invariant checking.
+This separation ensures that importing and running custom domains against the
+generic core (`adapter.py`, `metrics.py`, `runner.py`, `engine.py`, and
+top-level `invariantforge`) loads **zero** e-commerce modules at runtime, while
+existing e-commerce imports from `invariantforge`, `invariantforge.adapter`,
+and `invariantforge.engine` continue working seamlessly via lazy PEP 562
+compatibility shims.
 
 ## State Model (`models.py`)
 
@@ -174,13 +192,19 @@ all domain-specific code (importing only the standard library, Hypothesis, and
   `milestone_extractor` override, returning a `StatefulTestResult` with passive
   `ExplorationMetrics` and any shrunk `FailureReport`.
 - **`engine.run_stateful_test(...)`** preserves backward compatibility for
-  existing callers: it handles e-commerce-only `coverage_guided` /
-  `enable_negative_probes` machine upgrades for `_BaseEcommerceStateMachine`
-  subclasses (rejecting those flags cleanly for custom domains) and delegates
-  all execution to `runner.run_stateful_test(...)`.
+  existing callers: when `coverage_guided=False` and
+  `enable_negative_probes=False` (the default), it delegates directly to
+  `runner.run_stateful_test(...)` without importing e-commerce modules; when
+  either flag is `True`, it lazily delegates machine upgrade resolution to
+  `invariantforge.domains.ecommerce.state_machine.resolve_ecommerce_state_machine()`
+  (which upgrades `_BaseEcommerceStateMachine` subclasses and rejects those
+  flags cleanly for custom domains).
 
 ### Hypothesis Stateful Exploration (E-Commerce Reference Domain)
 
+Defined in `src/invariantforge/domains/ecommerce/state_machine.py` (and
+re-exported from `invariantforge.domains.ecommerce` plus lazily from
+`invariantforge.engine` for backward compatibility),
 `_BaseEcommerceStateMachine` subclasses `InvariantStateMachine` (inheriting
 engine lifecycle, transition-coverage teardown, and `@invariant()` checking),
 and `EcommerceStateMachine` drives `InvariantEngine` directly using
