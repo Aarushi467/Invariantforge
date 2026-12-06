@@ -13,7 +13,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from invariantforge.adapter import EcommerceMilestoneExtractor
+from invariantforge.domains.ecommerce.adapter import EcommerceMilestoneExtractor
 from invariantforge.models import OrderPaymentState, OrderStatus, SystemState
 
 if TYPE_CHECKING:

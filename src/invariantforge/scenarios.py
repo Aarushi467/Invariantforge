@@ -10,15 +10,17 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from invariantforge.engine import (
+from invariantforge.domains.ecommerce.state_machine import (
     CoverageGuidedStateMachine,
     EcommerceStateMachine,
-    ExecutionReport,
-    InvariantEngine,
     ProbingCoverageGuidedStateMachine,
     ProbingEcommerceStateMachine,
-    StatefulTestResult,
     create_state_machine,
+)
+from invariantforge.engine import (
+    ExecutionReport,
+    InvariantEngine,
+    StatefulTestResult,
     run_stateful_test,
 )
 from invariantforge.invariants import DEFAULT_INVARIANTS, InvariantCheck
