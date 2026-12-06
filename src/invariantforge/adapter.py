@@ -1,32 +1,26 @@
-"""Generic system adapter contract and default e-commerce adapter.
+"""Generic system adapter and invariant contracts for InvariantForge.
 
-Defines the minimal ``SystemAdapter`` boundary that ``InvariantEngine`` uses
-to snapshot state, execute operations, fingerprint state for rejected-operation
-mutation detection and transition coverage, and optionally skip unnecessary
-fingerprinting when transition tracking is disabled.
+Defines the domain-agnostic boundary consumed by ``InvariantEngine``:
+- ``Serializable`` / ``StateT`` / ``OpT``
+- ``GenericOutcome`` & ``OperationResult``
+- ``InvariantViolation``, ``InvariantCheck``, & ``evaluate_invariants``
+- ``SystemAdapter`` protocol
+
+This module has zero top-level imports from any domain module. Legacy
+e-commerce exports (``EcommerceAdapter``, ``EcommerceMilestoneExtractor``,
+``ECOMMERCE_MILESTONES``, ``_state_fingerprint``) live in
+``invariantforge.domains.ecommerce.adapter`` and remain lazily accessible
+here for backward compatibility.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Protocol, TypeVar
 
-from invariantforge.metrics import HistoryStep, StateFingerprint
-from invariantforge.models import SystemState
-from invariantforge.operations import (
-    CancelOrder,
-    ChargePayment,
-    ConfirmOrder,
-    IdempotentPaymentProcessor,
-    Operation,
-    OperationOutcome,
-    OperationResult,
-    PaymentProcessor,
-    RetryPayment,
-    check_preconditions,
-    execute_operation,
-)
+from invariantforge.metrics import StateFingerprint
 
 
 class Serializable(Protocol):
@@ -39,6 +33,7 @@ class Serializable(Protocol):
 
 StateT = TypeVar("StateT", bound=Serializable)
 OpT = TypeVar("OpT", bound=Serializable)
+CheckStateT = TypeVar("CheckStateT")
 
 
 class GenericOutcome(StrEnum):
@@ -53,6 +48,63 @@ class GenericOutcome(StrEnum):
     PRECONDITION_FAILED = "PRECONDITION_FAILED"
     REJECTED = "REJECTED"
     FAILED = "FAILED"
+
+
+@dataclass(frozen=True)
+class OperationResult:
+    """Result returned after attempting to execute an operation.
+
+    ``outcome`` accepts any ``StrEnum`` (such as ``GenericOutcome`` for custom
+    domain adapters or domain-specific outcome enums) so outcomes remain
+    structured, typed, and JSON-serializable via ``.value``.
+    """
+
+    executed: bool
+    outcome: StrEnum
+    message: str
+    details: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable representation of the result."""
+        return {
+            "executed": self.executed,
+            "outcome": self.outcome.value,
+            "message": self.message,
+            "details": dict(self.details),
+        }
+
+
+@dataclass(frozen=True)
+class InvariantViolation:
+    """Structured description of a single invariant violation."""
+
+    invariant_name: str
+    message: str
+    details: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable representation of the violation."""
+        return {
+            "invariant_name": self.invariant_name,
+            "message": self.message,
+            "details": dict(self.details),
+        }
+
+
+InvariantCheck = Callable[[CheckStateT], InvariantViolation | None]
+
+
+def evaluate_invariants(
+    state: CheckStateT,
+    invariants: Sequence[InvariantCheck[CheckStateT]],
+) -> list[InvariantViolation]:
+    """Run all configured invariant checks against ``state`` and return violations."""
+    violations: list[InvariantViolation] = []
+    for invariant_check in invariants:
+        violation = invariant_check(state)
+        if violation is not None:
+            violations.append(violation)
+    return violations
 
 
 class SystemAdapter(Protocol[StateT, OpT]):
@@ -80,150 +132,35 @@ class SystemAdapter(Protocol[StateT, OpT]):
         ...
 
 
-def _state_fingerprint(state: SystemState) -> tuple[Any, ...]:
-    """Return a lightweight immutable fingerprint of e-commerce ``SystemState``.
-
-    Captures every field of ``SystemState`` (including internal sequence
-    counters) without using ``copy.deepcopy``.
-    """
-    return (
-        tuple(sorted(state.inventory.items())),
-        tuple(
-            (
-                order_id,
-                order.order_id,
-                order.sku,
-                order.quantity,
-                order.amount_cents,
-                order.status,
-                order.confirmed,
-                order.reservation_id,
-                order.payment_id,
-                order.payment_state,
-                order.pending_idempotency_key,
-            )
-            for order_id, order in sorted(state.orders.items())
-        ),
-        tuple(
-            (
-                res_id,
-                res.reservation_id,
-                res.order_id,
-                res.sku,
-                res.quantity,
-                res.status,
-            )
-            for res_id, res in sorted(state.reservations.items())
-        ),
-        tuple(
-            (
-                payment.payment_id,
-                payment.order_id,
-                payment.amount_cents,
-                payment.idempotency_key,
-                payment.status,
-                payment.attempt,
-            )
-            for payment in state.payments
-        ),
-        tuple(sorted(state.idempotency_keys.items())),
-        state._reservation_seq,
-        state._payment_seq,
-    )
-
-
-class EcommerceAdapter:
-    """Default ``SystemAdapter`` wrapping the simulated e-commerce domain."""
-
-    def __init__(
-        self,
-        payment_processor: PaymentProcessor | None = None,
-        *,
-        fingerprint_fn: Callable[[SystemState], StateFingerprint] | None = None,
-    ) -> None:
-        self.payment_processor: PaymentProcessor = (
-            payment_processor
-            if payment_processor is not None
-            else IdempotentPaymentProcessor()
-        )
-        self._fingerprint_fn: Callable[[SystemState], StateFingerprint] = (
-            fingerprint_fn if fingerprint_fn is not None else _state_fingerprint
-        )
-
-    def snapshot(self, state: SystemState) -> SystemState:
-        """Create an isolated deep copy of ``SystemState``."""
-        return state.snapshot()
-
-    def execute(self, state: SystemState, operation: Operation) -> OperationResult:
-        """Execute an e-commerce operation using the configured payment processor."""
-        return execute_operation(state, operation, self.payment_processor)
-
-    def fingerprint(self, state: SystemState) -> StateFingerprint:
-        """Compute the deterministic value fingerprint of ``SystemState``."""
-        return self._fingerprint_fn(state)
-
-    def may_reject(self, state: SystemState, operation: Operation) -> bool:
-        """Return True for payment operations or operations failing preconditions."""
-        return isinstance(
-            operation, (ChargePayment, RetryPayment)
-        ) or check_preconditions(state, operation) is not None
-
-
-ECOMMERCE_MILESTONES: tuple[str, ...] = (
-    "ambiguous_timeouts",
-    "confirmed_orders_cancelled",
-    "idempotent_replays",
-    "orders_confirmed",
-    "refunded_cancellations",
+_LEGACY_ECOMMERCE_EXPORTS: frozenset[str] = frozenset(
+    {
+        "ECOMMERCE_MILESTONES",
+        "EcommerceAdapter",
+        "EcommerceMilestoneExtractor",
+        "_state_fingerprint",
+    }
 )
 
 
-class EcommerceMilestoneExtractor:
-    """Extracts e-commerce order and payment lifecycle milestones from one run."""
+def __getattr__(name: str) -> Any:
+    if name in _LEGACY_ECOMMERCE_EXPORTS:
+        from invariantforge.domains.ecommerce import adapter as ecommerce_adapter
 
-    @property
-    def milestone_names(self) -> tuple[str, ...]:
-        """Return the canonical sorted e-commerce lifecycle milestone keys."""
-        return ECOMMERCE_MILESTONES
+        return getattr(ecommerce_adapter, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-    def extract_milestones(
-        self,
-        history: Sequence[HistoryStep],
-    ) -> dict[str, int]:
-        """Compute per-run e-commerce milestone counts from a single instance's history."""
-        counts: dict[str, int] = {name: 0 for name in ECOMMERCE_MILESTONES}
-        confirmed_order_ids: set[str] = set()
 
-        for entry in history:
-            if not entry.result.executed:
-                continue
-
-            if isinstance(entry.operation, ConfirmOrder):
-                counts["orders_confirmed"] += 1
-                confirmed_order_ids.add(entry.operation.order_id)
-            elif isinstance(entry.operation, CancelOrder):
-                if entry.operation.order_id in confirmed_order_ids:
-                    counts["confirmed_orders_cancelled"] += 1
-                    confirmed_order_ids.discard(entry.operation.order_id)
-                if entry.result.details.get("refunded_payment_ids"):
-                    counts["refunded_cancellations"] += 1
-
-            if entry.result.outcome == OperationOutcome.AMBIGUOUS_TIMEOUT:
-                counts["ambiguous_timeouts"] += 1
-            elif entry.result.outcome == OperationOutcome.IDEMPOTENT_REPLAY:
-                counts["idempotent_replays"] += 1
-
-        return counts
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | _LEGACY_ECOMMERCE_EXPORTS)
 
 
 __all__ = [
-    "ECOMMERCE_MILESTONES",
-    "EcommerceAdapter",
-    "EcommerceMilestoneExtractor",
     "GenericOutcome",
+    "InvariantCheck",
+    "InvariantViolation",
     "OperationResult",
     "Serializable",
     "StateFingerprint",
     "SystemAdapter",
-    "_state_fingerprint",
+    "evaluate_invariants",
 ]

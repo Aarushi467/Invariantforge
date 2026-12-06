@@ -9,10 +9,11 @@ can be swapped cleanly under the exact same system rules.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Protocol
 
+from invariantforge.adapter import OperationResult
 from invariantforge.models import (
     Order,
     OrderPaymentState,
@@ -33,30 +34,6 @@ class OperationOutcome(StrEnum):
     PAYMENT_FAILED = "PAYMENT_FAILED"
     AMBIGUOUS_TIMEOUT = "AMBIGUOUS_TIMEOUT"
     IDEMPOTENT_REPLAY = "IDEMPOTENT_REPLAY"
-
-
-@dataclass(frozen=True)
-class OperationResult:
-    """Result returned after attempting to execute an operation.
-
-    ``outcome`` accepts any ``StrEnum`` (such as ``GenericOutcome`` for custom
-    domain adapters or ``OperationOutcome`` for the built-in e-commerce domain)
-    so outcomes remain structured, typed, and JSON-serializable via ``.value``.
-    """
-
-    executed: bool
-    outcome: StrEnum
-    message: str
-    details: dict[str, Any] = field(default_factory=dict)
-
-    def to_dict(self) -> dict[str, Any]:
-        """Return a JSON-serializable representation of the result."""
-        return {
-            "executed": self.executed,
-            "outcome": self.outcome.value,
-            "message": self.message,
-            "details": dict(self.details),
-        }
 
 
 # ---------------------------------------------------------------------------

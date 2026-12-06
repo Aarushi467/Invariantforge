@@ -8,10 +8,14 @@ accepts a ``SystemState`` and returns either ``None`` (invariant holds) or an
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
-from typing import Any, TypeVar
+from collections.abc import Sequence
+from typing import TypeVar
 
+from invariantforge.adapter import (
+    InvariantCheck,
+    InvariantViolation,
+    evaluate_invariants,
+)
 from invariantforge.models import (
     OrderPaymentState,
     OrderStatus,
@@ -21,26 +25,7 @@ from invariantforge.models import (
     SystemState,
 )
 
-
-@dataclass(frozen=True)
-class InvariantViolation:
-    """Structured description of a single invariant violation."""
-
-    invariant_name: str
-    message: str
-    details: dict[str, Any] = field(default_factory=dict)
-
-    def to_dict(self) -> dict[str, Any]:
-        """Return a JSON-serializable representation of the violation."""
-        return {
-            "invariant_name": self.invariant_name,
-            "message": self.message,
-            "details": dict(self.details),
-        }
-
-
 StateT = TypeVar("StateT")
-InvariantCheck = Callable[[StateT], InvariantViolation | None]
 
 
 def check_inventory_non_negative(state: SystemState) -> InvariantViolation | None:
@@ -445,9 +430,4 @@ def check_all_invariants(
     invariants: Sequence[InvariantCheck[StateT]] = DEFAULT_INVARIANTS,  # type: ignore[assignment]
 ) -> list[InvariantViolation]:
     """Run all configured invariant checks against ``state`` and return violations."""
-    violations: list[InvariantViolation] = []
-    for invariant_check in invariants:
-        violation = invariant_check(state)
-        if violation is not None:
-            violations.append(violation)
-    return violations
+    return evaluate_invariants(state, invariants)
