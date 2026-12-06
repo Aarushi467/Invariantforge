@@ -24,13 +24,17 @@ from invariantforge.engine import (
     ExecutionReport,
     FailureReport,
     InvariantEngine,
-    InvariantViolationError,
     OperationHistoryEntry,
     ProbingCoverageGuidedStateMachine,
     ProbingEcommerceStateMachine,
-    StatefulTestResult,
     create_state_machine,
     run_stateful_test,
+)
+from invariantforge.runner import (
+    InvariantStateMachine,
+    InvariantViolationError,
+    StatefulEngineProtocol,
+    StatefulTestResult,
 )
 from invariantforge.metrics import (
     ExplorationMetrics,
@@ -122,6 +126,7 @@ __all__ = [
     "IdempotentPaymentProcessor",
     "InvariantCheck",
     "InvariantEngine",
+    "InvariantStateMachine",
     "InvariantViolation",
     "InvariantViolationError",
     "MetricsAccumulator",
@@ -150,6 +155,7 @@ __all__ = [
     "Serializable",
     "StateFingerprint",
     "StateTransition",
+    "StatefulEngineProtocol",
     "StatefulTestResult",
     "StepResultProtocol",
     "SystemAdapter",
