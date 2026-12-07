@@ -20,7 +20,7 @@ Or pass an explicit seed:
 .venv/bin/python examples/http_api_domain.py --seed 42
 ```
 
-The script runs three stages using Python's standard library (`http.server` and
+The script runs four stages using Python's standard library (`http.server` and
 `http.client`) with zero extra dependencies:
 
 1. **Passing HTTP exploration**: Exercises a healthy local loopback server
@@ -34,6 +34,11 @@ The script runs three stages using Python's standard library (`http.server` and
    same `Idempotency-Key`).
 3. **Deterministic HTTP replay**: Replays the exact captured operation sequence
    against fresh buggy (fails) and fixed (passes) HTTP servers.
+4. **Deterministic fault injection & replay**: Enables `enable_fault_injection=True`
+   to inject timeouts, abrupt socket disconnects, pre/post-commit `5xx` errors,
+   and malformed bodies, verifying that the healthy idempotent server passes
+   with zero oracle false positives while the buggy server fails, shrinks, and
+   replays deterministically.
 
 ## How the Generic Runner Interacts with HTTP
 
@@ -67,24 +72,48 @@ HttpApiAdapter (SystemAdapter)
   3. `check_read_your_writes_consistency`: `GET /resources/{id}` agrees with
      both `observed_resources` and `expected_resources`.
 
-## Separating Transport Errors, API Rejections, and Successes
+## Separating Transport Errors, Faults, API Rejections, and Successes
 
-`HttpApiOutcome` separates failures by layer so metrics and invariant checks
-remain accurate:
+`HttpApiOutcome` separates failures by layer so metrics, oracle reconciliation,
+and invariant checks remain accurate:
 
 | Outcome | Trigger | `executed` | State handling |
 | --- | --- | --- | --- |
-| `SUCCEEDED` | HTTP `200`/`201` fresh mutation or `GET` | `True` | Updates `observed_resources` and reference oracle |
-| `IDEMPOTENT_REPLAY` | HTTP `200` with `idempotent_replay: true` | `True` | Updates `observed_resources`; oracle expects no duplicate mutation |
+| `SUCCEEDED` | HTTP `200`/`201` fresh mutation or `GET` | `True` | Updates `observed_resources` and resolves oracle |
+| `IDEMPOTENT_REPLAY` | HTTP `200` with `idempotent_replay: true` | `True` | Updates `observed_resources`; resolves any pending ambiguous op as committed once |
 | `PRECONDITION_FAILED` | HTTP `400` malformed/invalid request | `False` | Refreshes `observed_resources` without updating oracle |
 | `API_REJECTED` | HTTP `404`/`409`/`422` domain rejection | `False` | Refreshes `observed_resources` without updating oracle |
-| `TRANSPORT_ERROR` | Connection refused, timeout, socket error, or non-JSON body | `False` | Leaves `HttpApiState` untouched |
+| `SERVER_ERROR` | HTTP `5xx` (`500`/`503`) | `True` on mutations (`False` on `GET`) | Records mutating request as pending-ambiguous in oracle |
+| `TIMEOUT` | Genuine client socket `TimeoutError` | `True` if transmitted (`False` if unreachable/`GET`) | Records mutating request as pending-ambiguous in oracle |
+| `MALFORMED_RESPONSE` | Non-JSON body or HTTP `2xx` missing required schema fields | `True` on mutations (`False` on `GET`) | Records mutating request as pending-ambiguous in oracle (never crashes with `KeyError`) |
+| `TRANSPORT_ERROR` | Connection refused or abrupt disconnect (`RemoteDisconnected`) | `False` if connect failed; `True` if dropped mid-mutation | Leaves state untouched when unreachable; records pending-ambiguous op on post-send disconnect |
 
 Refreshing `observed_resources` on `4xx` API rejections ensures that if a buggy
 HTTP endpoint returns `4xx` while still mutating server state, `InvariantEngine`
-automatically detects `rejected_operation_no_state_mutation`. Leaving state
-untouched on `TRANSPORT_ERROR` keeps network/availability errors clearly
-distinct from rejected-operation state mutations.
+automatically detects `rejected_operation_no_state_mutation`.
+
+## Deterministic Fault Injection & Ambiguous-Request Oracle
+
+Real HTTP failures (timeouts, dropped connections, `500`s, or truncated
+responses) can occur **before** or **after** the server commits a mutation.
+A naive single-state oracle would false-fail on a healthy idempotent service
+the moment a post-commit timeout occurs.
+
+To keep testing deterministic, shrinkable, and free of false positives:
+
+- **Operation-scoped fault injection (`HttpFault` + `X-Inject-Fault`)**: Faults
+  are carried explicitly on the frozen operation dataclass (`inject_fault=...`)
+  rather than driven by random server state or request counters. When Hypothesis
+  shrinks a failing trace, the exact fault stays attached to its step and
+  `replay_http_sequence()` reproduces the exact failure deterministically.
+- **Fault-aware oracle reconciliation (`reachable_snapshots_for`)**:
+  `HttpApiState` tracks `pending_ambiguous_creates` and
+  `pending_ambiguous_consumes`. While an operation is ambiguous, both its
+  pre-commit and post-commit effects are valid in the oracle. Once a client
+  retry succeeds (fresh commit after a pre-commit fault, or `IDEMPOTENT_REPLAY`
+  after a post-commit fault), the ambiguity resolves to a single committed
+  effect — so a buggy non-idempotent server that applies the mutation twice is
+  caught immediately.
 
 ## Deterministic Lifecycle and State Isolation
 
