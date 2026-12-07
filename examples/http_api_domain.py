@@ -1,9 +1,9 @@
-"""Self-contained HTTP API reference integration for InvariantForge.
+"""Self-contained HTTP API reference integration with deterministic fault injection.
 
 Demonstrates stateful exploration across a real local HTTP service boundary
-using only Python's standard library (``http.server`` + ``http.client``),
-Hypothesis, and InvariantForge's domain-agnostic core (zero imports of
-e-commerce modules):
+under realistic network and server failure conditions using only Python's
+standard library (``http.server`` + ``http.client``), Hypothesis, and
+InvariantForge's domain-agnostic core (zero imports of e-commerce modules):
 
 1. Minimal deterministic local HTTP service (``LocalQuotaHttpServer``) exposing:
    - ``POST /resources`` (create with ``Idempotency-Key``)
@@ -12,20 +12,25 @@ e-commerce modules):
    - ``GET /resources/{id}`` (retrieve single resource)
    - ``GET /resources`` (observe all resources over HTTP)
    - ``POST /_reset`` (deterministic state reset between runs)
+   - Deterministic per-request fault injection via ``X-Inject-Fault`` header
+     (post-commit timeout, post-commit disconnect, pre/post-commit 5xx errors,
+     pre/post-commit malformed bodies, and missing-field JSON responses)
 2. ``HttpApiAdapter`` implementing ``SystemAdapter`` purely via HTTP requests
    with clear distinction between:
-   - ``TRANSPORT_ERROR`` (connection/socket/protocol failure)
+   - ``TRANSPORT_ERROR`` (connection refused, abrupt socket disconnect)
+   - ``TIMEOUT`` (client socket timeout)
+   - ``MALFORMED_RESPONSE`` (invalid JSON or missing required response fields)
+   - ``SERVER_ERROR`` (HTTP 5xx)
    - ``PRECONDITION_FAILED`` (HTTP 400 invalid input)
    - ``API_REJECTED`` (HTTP 404/409/422 domain rejection)
    - ``SUCCEEDED`` / ``IDEMPOTENT_REPLAY`` (HTTP 2xx)
-3. Observed service state + client reference oracle (``HttpApiState``) and
-   three invariants (``check_quota_within_bounds``,
-   ``check_observed_matches_expected_oracle``,
-   ``check_read_your_writes_consistency``)
-4. Custom ``InvariantStateMachine`` (``HttpApiStateMachine`` &
-   ``BuggyHttpApiStateMachine``) with deterministic setup/teardown
-5. Reproducible seeded exploration, bug discovery & shrinking when
-   ``Idempotency-Key`` deduplication is broken, and deterministic HTTP replay
+3. Observed service state + fault-aware reference oracle (``HttpApiState``)
+   tracking pending ambiguous in-flight mutations so healthy idempotent servers
+   produce zero false positives under pre/post-commit faults while buggy
+   non-idempotent retries are caught immediately.
+4. Custom ``InvariantStateMachine`` (``HttpApiStateMachine``) with opt-in
+   deterministic fault injection (``enable_fault_injection=True``), shrinking,
+   seed reproducibility, and deterministic HTTP replay.
 
 Run directly from the repository root:
 
@@ -66,7 +71,32 @@ from invariantforge.runner import (
 
 
 # ---------------------------------------------------------------------------
-# 1. Minimal Deterministic Local HTTP Service (stdlib only)
+# 1. Deterministic Fault Injection Modes
+# ---------------------------------------------------------------------------
+
+
+class HttpFault(StrEnum):
+    """Deterministic per-request HTTP fault modes sent via ``X-Inject-Fault``."""
+
+    TIMEOUT_AFTER_COMMIT = "timeout_after_commit"
+    DISCONNECT_AFTER_COMMIT = "disconnect_after_commit"
+    SERVER_ERROR_BEFORE_COMMIT = "server_error_before_commit"
+    SERVER_ERROR_AFTER_COMMIT = "server_error_after_commit"
+    MALFORMED_BODY_BEFORE_COMMIT = "malformed_body_before_commit"
+    MALFORMED_BODY_AFTER_COMMIT = "malformed_body_after_commit"
+    MISSING_FIELDS_RESPONSE = "missing_fields_response"
+
+
+_PRE_COMMIT_FAULTS: frozenset[HttpFault] = frozenset(
+    {
+        HttpFault.SERVER_ERROR_BEFORE_COMMIT,
+        HttpFault.MALFORMED_BODY_BEFORE_COMMIT,
+    }
+)
+
+
+# ---------------------------------------------------------------------------
+# 2. Minimal Deterministic Local HTTP Service (stdlib only)
 # ---------------------------------------------------------------------------
 
 
@@ -81,8 +111,11 @@ class _QuotaHttpServer(ThreadingHTTPServer):
         server_address: tuple[str, int],
         *,
         ignore_idempotency_key_bug: bool = False,
+        fault_timeout_delay_seconds: float = 0.35,
     ) -> None:
         self.ignore_idempotency_key_bug: bool = ignore_idempotency_key_bug
+        self.fault_timeout_delay_seconds: float = fault_timeout_delay_seconds
+        self.shutdown_event = threading.Event()
         self.state_lock = threading.Lock()
         self.resources: dict[str, dict[str, Any]] = {}
         self.create_keys: dict[str, dict[str, Any]] = {}
@@ -96,6 +129,11 @@ class _QuotaHttpServer(ThreadingHTTPServer):
             self.create_keys.clear()
             self.consume_keys.clear()
 
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        # Expected client disconnects after injected timeouts or abrupt socket
+        # closures should not pollute stderr during tests.
+        return
+
 
 class _QuotaRequestHandler(BaseHTTPRequestHandler):
     """JSON HTTP handler implementing the stateful quota resource API."""
@@ -103,16 +141,105 @@ class _QuotaRequestHandler(BaseHTTPRequestHandler):
     server: _QuotaHttpServer  # type: ignore[assignment]
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-        # Suppress stderr access logs during automated runs and tests.
         return
 
     def _send_json(self, status_code: int, payload: dict[str, Any]) -> None:
         body = json.dumps(payload, sort_keys=True).encode("utf-8")
-        self.send_response(status_code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except OSError:
+            # Client may have timed out and closed the connection.
+            return
+
+    def _send_raw(
+        self,
+        status_code: int,
+        content_type: str,
+        body: bytes,
+    ) -> None:
+        try:
+            self.send_response(status_code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except OSError:
+            return
+
+    def _parse_fault_header(self) -> HttpFault | None:
+        raw = self.headers.get("X-Inject-Fault", "").strip()
+        if not raw:
+            return None
+        try:
+            return HttpFault(raw)
+        except ValueError:
+            return None
+
+    def _apply_pre_commit_fault(self, fault: HttpFault | None) -> bool:
+        if fault == HttpFault.SERVER_ERROR_BEFORE_COMMIT:
+            self._send_json(
+                503,
+                {"error": "Injected 503 service unavailable before commit."},
+            )
+            return True
+        if fault == HttpFault.MALFORMED_BODY_BEFORE_COMMIT:
+            self._send_raw(
+                502,
+                "text/html",
+                b"<html><body>502 Bad Gateway</body></html>",
+            )
+            return True
+        return False
+
+    def _apply_post_commit_fault(
+        self,
+        fault: HttpFault | None,
+        *,
+        resource_id: str,
+    ) -> bool:
+        if fault is None or fault in _PRE_COMMIT_FAULTS:
+            return False
+        if fault == HttpFault.TIMEOUT_AFTER_COMMIT:
+            # Interruptible wait so server.stop() wakes immediately with zero lag.
+            self.server.shutdown_event.wait(self.server.fault_timeout_delay_seconds)
+            if not self.server.shutdown_event.is_set():
+                self._send_json(
+                    200,
+                    {"delayed_response": True, "resource_id": resource_id},
+                )
+            return True
+        if fault == HttpFault.DISCONNECT_AFTER_COMMIT:
+            # Close the underlying socket abruptly before writing a status line.
+            self.close_connection = True
+            try:
+                self.connection.close()
+            except OSError:
+                pass
+            return True
+        if fault == HttpFault.SERVER_ERROR_AFTER_COMMIT:
+            self._send_json(
+                500,
+                {"error": "Injected 500 internal server error after commit."},
+            )
+            return True
+        if fault == HttpFault.MALFORMED_BODY_AFTER_COMMIT:
+            self._send_raw(
+                200,
+                "application/json",
+                b'{"resource": {"resource_id": "truncated',
+            )
+            return True
+        if fault == HttpFault.MISSING_FIELDS_RESPONSE:
+            self._send_json(
+                200,
+                {"resource": {"resource_id": resource_id}},
+            )
+            return True
+        return False
 
     def _read_json_body(self) -> dict[str, Any] | None:
         raw_length = self.headers.get("Content-Length", "0")
@@ -152,6 +279,9 @@ class _QuotaRequestHandler(BaseHTTPRequestHandler):
             rest = path[len("/resources/") :]
             if "/" not in rest and rest:
                 resource_id = unquote(rest)
+                fault = self._parse_fault_header()
+                if self._apply_pre_commit_fault(fault):
+                    return
                 with self.server.state_lock:
                     record = self.server.resources.get(resource_id)
                     if record is None:
@@ -160,7 +290,10 @@ class _QuotaRequestHandler(BaseHTTPRequestHandler):
                             {"error": f"Resource {resource_id!r} not found."},
                         )
                         return
-                    self._send_json(200, {"resource": dict(record)})
+                    snapshot_record = dict(record)
+                if self._apply_post_commit_fault(fault, resource_id=resource_id):
+                    return
+                self._send_json(200, {"resource": snapshot_record})
                 return
 
         self._send_json(404, {"error": f"Unknown endpoint {path!r}."})
@@ -194,6 +327,7 @@ class _QuotaRequestHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": f"Unknown endpoint {path!r}."})
 
     def _handle_create_resource(self) -> None:
+        fault = self._parse_fault_header()
         body = self._read_json_body()
         if body is None:
             self._send_json(400, {"error": "Request body must be a JSON object."})
@@ -222,40 +356,43 @@ class _QuotaRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if self._apply_pre_commit_fault(fault):
+            return
+
         with self.server.state_lock:
             existing_by_key = self.server.create_keys.get(idempotency_key)
             if existing_by_key is not None:
-                self._send_json(
-                    200,
-                    {
-                        "resource": dict(existing_by_key),
-                        "idempotent_replay": True,
-                    },
-                )
-                return
-
-            if resource_id in self.server.resources:
+                replay_record = dict(existing_by_key)
+                is_replay = True
+            elif resource_id in self.server.resources:
                 self._send_json(
                     409,
                     {"error": f"Resource {resource_id!r} already exists."},
                 )
                 return
+            else:
+                record = {
+                    "resource_id": resource_id,
+                    "quota_limit": quota_limit,
+                    "used": 0,
+                    "version": 1,
+                    "archived": False,
+                }
+                self.server.resources[resource_id] = record
+                self.server.create_keys[idempotency_key] = dict(record)
+                replay_record = dict(record)
+                is_replay = False
 
-            record = {
-                "resource_id": resource_id,
-                "quota_limit": quota_limit,
-                "used": 0,
-                "version": 1,
-                "archived": False,
-            }
-            self.server.resources[resource_id] = record
-            self.server.create_keys[idempotency_key] = dict(record)
-            self._send_json(
-                201,
-                {"resource": dict(record), "idempotent_replay": False},
-            )
+        if self._apply_post_commit_fault(fault, resource_id=resource_id):
+            return
+
+        self._send_json(
+            200 if is_replay else 201,
+            {"resource": replay_record, "idempotent_replay": is_replay},
+        )
 
     def _handle_consume_quota(self, resource_id: str) -> None:
+        fault = self._parse_fault_header()
         body = self._read_json_body()
         if body is None:
             self._send_json(400, {"error": "Request body must be a JSON object."})
@@ -280,6 +417,9 @@ class _QuotaRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if self._apply_pre_commit_fault(fault):
+            return
+
         with self.server.state_lock:
             record = self.server.resources.get(resource_id)
             if record is None:
@@ -294,42 +434,41 @@ class _QuotaRequestHandler(BaseHTTPRequestHandler):
                 not self.server.ignore_idempotency_key_bug
                 and key_tuple in self.server.consume_keys
             ):
-                self._send_json(
-                    200,
-                    {
-                        "resource": dict(self.server.consume_keys[key_tuple]),
-                        "idempotent_replay": True,
-                    },
-                )
-                return
+                snapshot = dict(self.server.consume_keys[key_tuple])
+                is_replay = True
+            else:
+                if record["archived"]:
+                    self._send_json(
+                        409,
+                        {"error": f"Resource {resource_id!r} is archived."},
+                    )
+                    return
 
-            if record["archived"]:
-                self._send_json(
-                    409,
-                    {"error": f"Resource {resource_id!r} is archived."},
-                )
-                return
+                if record["used"] + amount > record["quota_limit"]:
+                    self._send_json(
+                        422,
+                        {
+                            "error": (
+                                f"Quota exceeded for {resource_id!r}: "
+                                f"{record['used']} + {amount} > {record['quota_limit']}."
+                            )
+                        },
+                    )
+                    return
 
-            if record["used"] + amount > record["quota_limit"]:
-                self._send_json(
-                    422,
-                    {
-                        "error": (
-                            f"Quota exceeded for {resource_id!r}: "
-                            f"{record['used']} + {amount} > {record['quota_limit']}."
-                        )
-                    },
-                )
-                return
+                record["used"] += amount
+                record["version"] += 1
+                snapshot = dict(record)
+                self.server.consume_keys[key_tuple] = snapshot
+                is_replay = False
 
-            record["used"] += amount
-            record["version"] += 1
-            snapshot = dict(record)
-            self.server.consume_keys[key_tuple] = snapshot
-            self._send_json(
-                200,
-                {"resource": snapshot, "idempotent_replay": False},
-            )
+        if self._apply_post_commit_fault(fault, resource_id=resource_id):
+            return
+
+        self._send_json(
+            200,
+            {"resource": snapshot, "idempotent_replay": is_replay},
+        )
 
     def _handle_archive_resource(self, resource_id: str) -> None:
         with self.server.state_lock:
@@ -356,11 +495,17 @@ class LocalQuotaHttpServer:
 
     Binds to ``127.0.0.1:0`` (ephemeral OS-assigned port) and shuts down its
     server thread and listening socket deterministically on ``stop()`` or
-    context-manager exit.
+    context-manager exit (interrupting any sleeping fault-timeout handlers).
     """
 
-    def __init__(self, *, ignore_idempotency_key_bug: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        ignore_idempotency_key_bug: bool = False,
+        fault_timeout_delay_seconds: float = 0.35,
+    ) -> None:
         self.ignore_idempotency_key_bug = ignore_idempotency_key_bug
+        self.fault_timeout_delay_seconds = fault_timeout_delay_seconds
         self._httpd: _QuotaHttpServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -391,6 +536,7 @@ class LocalQuotaHttpServer:
         self._httpd = _QuotaHttpServer(
             ("127.0.0.1", 0),
             ignore_idempotency_key_bug=self.ignore_idempotency_key_bug,
+            fault_timeout_delay_seconds=self.fault_timeout_delay_seconds,
         )
         self._thread = threading.Thread(
             target=self._httpd.serve_forever,
@@ -407,6 +553,7 @@ class LocalQuotaHttpServer:
         self._httpd = None
         self._thread = None
         if httpd is not None:
+            httpd.shutdown_event.set()
             httpd.shutdown()
             httpd.server_close()
         if thread is not None:
@@ -420,18 +567,25 @@ class LocalQuotaHttpServer:
 
 
 # ---------------------------------------------------------------------------
-# 2. Domain State, Operations, and Outcomes
+# 3. Domain State, Operations, and Outcomes
 # ---------------------------------------------------------------------------
 
 
 class HttpApiOutcome(StrEnum):
-    """Distinct outcomes separating HTTP transport, API rejections, and successes."""
+    """Distinct outcomes separating transport, timeout, schema, server, API, and success."""
 
     SUCCEEDED = "SUCCEEDED"
     IDEMPOTENT_REPLAY = "IDEMPOTENT_REPLAY"
     PRECONDITION_FAILED = "PRECONDITION_FAILED"
     API_REJECTED = "API_REJECTED"
+    SERVER_ERROR = "SERVER_ERROR"
+    TIMEOUT = "TIMEOUT"
+    MALFORMED_RESPONSE = "MALFORMED_RESPONSE"
     TRANSPORT_ERROR = "TRANSPORT_ERROR"
+
+
+class _HttpSchemaError(ValueError):
+    """Raised when an HTTP response payload violates the expected JSON schema."""
 
 
 @dataclass(frozen=True)
@@ -454,82 +608,82 @@ class ResourceSnapshot:
         }
 
     @classmethod
-    def from_dict(cls, raw: dict[str, Any]) -> ResourceSnapshot:
+    def from_dict(cls, raw: Any) -> ResourceSnapshot:
+        if not isinstance(raw, dict):
+            raise _HttpSchemaError(
+                f"Expected resource object dict, got {type(raw).__name__}."
+            )
+        required = ("resource_id", "quota_limit", "used", "version", "archived")
+        missing = [k for k in required if k not in raw]
+        if missing:
+            raise _HttpSchemaError(
+                f"Resource payload missing required field(s): {missing}."
+            )
+        resource_id = raw["resource_id"]
+        quota_limit = raw["quota_limit"]
+        used = raw["used"]
+        version = raw["version"]
+        archived = raw["archived"]
+        if (
+            not isinstance(resource_id, str)
+            or isinstance(quota_limit, bool)
+            or not isinstance(quota_limit, int)
+            or isinstance(used, bool)
+            or not isinstance(used, int)
+            or isinstance(version, bool)
+            or not isinstance(version, int)
+            or not isinstance(archived, bool)
+        ):
+            raise _HttpSchemaError(f"Resource payload has invalid field types: {raw!r}.")
         return cls(
-            resource_id=str(raw["resource_id"]),
-            quota_limit=int(raw["quota_limit"]),
-            used=int(raw["used"]),
-            version=int(raw["version"]),
-            archived=bool(raw["archived"]),
+            resource_id=resource_id,
+            quota_limit=quota_limit,
+            used=used,
+            version=version,
+            archived=archived,
         )
-
-
-@dataclass
-class HttpApiState:
-    """Observed HTTP service state paired with a lightweight reference oracle."""
-
-    observed_resources: dict[str, ResourceSnapshot] = field(default_factory=dict)
-    expected_resources: dict[str, ResourceSnapshot] = field(default_factory=dict)
-    seen_create_keys: set[str] = field(default_factory=set)
-    seen_consume_keys: set[tuple[str, str]] = field(default_factory=set)
-    last_get_resource_id: str | None = None
-    last_get_snapshot: ResourceSnapshot | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "observed_resources": {
-                rid: snap.to_dict()
-                for rid, snap in sorted(self.observed_resources.items())
-            },
-            "expected_resources": {
-                rid: snap.to_dict()
-                for rid, snap in sorted(self.expected_resources.items())
-            },
-            "seen_create_keys": sorted(self.seen_create_keys),
-            "seen_consume_keys": sorted(
-                f"{rid}:{key}" for rid, key in self.seen_consume_keys
-            ),
-            "last_get_resource_id": self.last_get_resource_id,
-            "last_get_snapshot": (
-                self.last_get_snapshot.to_dict()
-                if self.last_get_snapshot is not None
-                else None
-            ),
-        }
 
 
 @dataclass(frozen=True)
 class CreateResource:
-    """POST /resources with Idempotency-Key."""
+    """POST /resources with Idempotency-Key and optional deterministic fault."""
 
     resource_id: str
     quota_limit: int
     idempotency_key: str
+    inject_fault: HttpFault | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "operation": "CreateResource",
             "resource_id": self.resource_id,
             "quota_limit": self.quota_limit,
             "idempotency_key": self.idempotency_key,
         }
+        if self.inject_fault is not None:
+            data["inject_fault"] = self.inject_fault.value
+        return data
 
 
 @dataclass(frozen=True)
 class ConsumeQuota:
-    """POST /resources/{resource_id}/consume with Idempotency-Key."""
+    """POST /resources/{resource_id}/consume with Idempotency-Key and optional fault."""
 
     resource_id: str
     amount: int
     idempotency_key: str
+    inject_fault: HttpFault | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "operation": "ConsumeQuota",
             "resource_id": self.resource_id,
             "amount": self.amount,
             "idempotency_key": self.idempotency_key,
         }
+        if self.inject_fault is not None:
+            data["inject_fault"] = self.inject_fault.value
+        return data
 
 
 @dataclass(frozen=True)
@@ -547,27 +701,98 @@ class ArchiveResource:
 
 @dataclass(frozen=True)
 class GetResource:
-    """GET /resources/{resource_id}."""
+    """GET /resources/{resource_id} with optional deterministic fault."""
 
     resource_id: str
+    inject_fault: HttpFault | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "operation": "GetResource",
             "resource_id": self.resource_id,
         }
+        if self.inject_fault is not None:
+            data["inject_fault"] = self.inject_fault.value
+        return data
 
 
 HttpApiOperation = CreateResource | ConsumeQuota | ArchiveResource | GetResource
 
 
+@dataclass
+class HttpApiState:
+    """Observed HTTP service state paired with a fault-aware reference oracle.
+
+    ``pending_ambiguous_creates`` and ``pending_ambiguous_consumes`` track
+    mutating requests whose HTTP response failed ambiguously (timeout, abrupt
+    disconnect, 5xx, or malformed body). While an operation is ambiguous, both
+    pre-commit and post-commit effects are valid in the oracle; once a retry
+    succeeds (or replays idempotently), ambiguity resolves to a single
+    committed transition so any duplicate application is detected immediately.
+    """
+
+    observed_resources: dict[str, ResourceSnapshot] = field(default_factory=dict)
+    expected_resources: dict[str, ResourceSnapshot] = field(default_factory=dict)
+    seen_create_keys: set[str] = field(default_factory=set)
+    seen_consume_keys: set[tuple[str, str]] = field(default_factory=set)
+    pending_ambiguous_creates: dict[str, CreateResource] = field(default_factory=dict)
+    pending_ambiguous_consumes: dict[tuple[str, str], ConsumeQuota] = field(
+        default_factory=dict
+    )
+    last_get_resource_id: str | None = None
+    last_get_snapshot: ResourceSnapshot | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "observed_resources": {
+                rid: snap.to_dict()
+                for rid, snap in sorted(self.observed_resources.items())
+            },
+            "expected_resources": {
+                rid: snap.to_dict()
+                for rid, snap in sorted(self.expected_resources.items())
+            },
+            "seen_create_keys": sorted(self.seen_create_keys),
+            "seen_consume_keys": sorted(
+                f"{rid}:{key}" for rid, key in self.seen_consume_keys
+            ),
+            "pending_ambiguous_creates": {
+                key: op.to_dict()
+                for key, op in sorted(self.pending_ambiguous_creates.items())
+            },
+            "pending_ambiguous_consumes": {
+                f"{rid}:{key}": op.to_dict()
+                for (rid, key), op in sorted(self.pending_ambiguous_consumes.items())
+            },
+            "last_get_resource_id": self.last_get_resource_id,
+            "last_get_snapshot": (
+                self.last_get_snapshot.to_dict()
+                if self.last_get_snapshot is not None
+                else None
+            ),
+        }
+
+
 # ---------------------------------------------------------------------------
-# 3. HTTP SystemAdapter
+# 4. HTTP SystemAdapter
 # ---------------------------------------------------------------------------
 
 
-class _HttpTransportFailure(Exception):
-    """Internal marker separating transport/protocol errors from HTTP responses."""
+class _HttpRequestError(Exception):
+    """Internal marker carrying classified HTTP failure outcome and reachability."""
+
+    def __init__(
+        self,
+        outcome: HttpApiOutcome,
+        message: str,
+        *,
+        may_have_reached_server: bool,
+        status_code: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.outcome = outcome
+        self.may_have_reached_server = may_have_reached_server
+        self.status_code = status_code
 
 
 class HttpApiAdapter:
@@ -577,7 +802,7 @@ class HttpApiAdapter:
     and state observation travels over ``http.client.HTTPConnection``.
     """
 
-    def __init__(self, base_url: str, *, timeout_seconds: float = 2.0) -> None:
+    def __init__(self, base_url: str, *, timeout_seconds: float = 0.25) -> None:
         parsed = urlparse(base_url)
         if parsed.scheme != "http" or not parsed.hostname or parsed.port is None:
             raise ValueError(
@@ -607,27 +832,46 @@ class HttpApiAdapter:
             self._port,
             timeout=self._timeout,
         )
+        connected = False
         try:
+            conn.connect()
+            connected = True
             conn.request(method, path, body=payload_bytes, headers=req_headers)
             response = conn.getresponse()
             raw = response.read()
             status_code = response.status
+        except TimeoutError as exc:
+            raise _HttpRequestError(
+                HttpApiOutcome.TIMEOUT,
+                f"TimeoutError: {exc}",
+                may_have_reached_server=connected,
+            ) from exc
         except (OSError, http.client.HTTPException) as exc:
-            raise _HttpTransportFailure(f"{type(exc).__name__}: {exc}") from exc
+            raise _HttpRequestError(
+                HttpApiOutcome.TRANSPORT_ERROR,
+                f"{type(exc).__name__}: {exc}",
+                may_have_reached_server=connected,
+            ) from exc
         finally:
             conn.close()
 
         try:
             decoded = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise _HttpTransportFailure(
-                f"Invalid JSON response (HTTP {status_code}): {exc}"
+            raise _HttpRequestError(
+                HttpApiOutcome.MALFORMED_RESPONSE,
+                f"Invalid JSON response (HTTP {status_code}): {exc}",
+                may_have_reached_server=True,
+                status_code=status_code,
             ) from exc
 
         if not isinstance(decoded, dict):
-            raise _HttpTransportFailure(
+            raise _HttpRequestError(
+                HttpApiOutcome.MALFORMED_RESPONSE,
                 f"Expected JSON object response (HTTP {status_code}), "
-                f"got {type(decoded).__name__}."
+                f"got {type(decoded).__name__}.",
+                may_have_reached_server=True,
+                status_code=status_code,
             )
         return status_code, decoded
 
@@ -635,20 +879,38 @@ class HttpApiAdapter:
         """Invoke ``POST /_reset`` over HTTP to clear service state before a run."""
         status_code, _ = self._request_json("POST", "/_reset")
         if status_code != 200:
-            raise _HttpTransportFailure(
-                f"POST /_reset returned unexpected HTTP {status_code}."
+            raise _HttpRequestError(
+                HttpApiOutcome.SERVER_ERROR
+                if status_code >= 500
+                else HttpApiOutcome.TRANSPORT_ERROR,
+                f"POST /_reset returned unexpected HTTP {status_code}.",
+                may_have_reached_server=True,
+                status_code=status_code,
             )
 
     def _fetch_observed_resources(self) -> dict[str, ResourceSnapshot]:
         status_code, payload = self._request_json("GET", "/resources")
         if status_code != 200 or not isinstance(payload.get("resources"), dict):
-            raise _HttpTransportFailure(
-                f"GET /resources returned unexpected HTTP {status_code}."
+            raise _HttpRequestError(
+                HttpApiOutcome.MALFORMED_RESPONSE
+                if status_code == 200
+                else HttpApiOutcome.SERVER_ERROR,
+                f"GET /resources returned unexpected HTTP {status_code}.",
+                may_have_reached_server=True,
+                status_code=status_code,
             )
-        return {
-            rid: ResourceSnapshot.from_dict(record)
-            for rid, record in payload["resources"].items()
-        }
+        try:
+            return {
+                rid: ResourceSnapshot.from_dict(record)
+                for rid, record in payload["resources"].items()
+            }
+        except _HttpSchemaError as exc:
+            raise _HttpRequestError(
+                HttpApiOutcome.MALFORMED_RESPONSE,
+                f"Malformed GET /resources payload: {exc}",
+                may_have_reached_server=True,
+                status_code=status_code,
+            ) from exc
 
     def snapshot(self, state: HttpApiState) -> HttpApiState:
         return HttpApiState(
@@ -656,6 +918,8 @@ class HttpApiAdapter:
             expected_resources=dict(state.expected_resources),
             seen_create_keys=set(state.seen_create_keys),
             seen_consume_keys=set(state.seen_consume_keys),
+            pending_ambiguous_creates=dict(state.pending_ambiguous_creates),
+            pending_ambiguous_consumes=dict(state.pending_ambiguous_consumes),
             last_get_resource_id=state.last_get_resource_id,
             last_get_snapshot=state.last_get_snapshot,
         )
@@ -666,6 +930,8 @@ class HttpApiAdapter:
             tuple(sorted(state.expected_resources.items())),
             tuple(sorted(state.seen_create_keys)),
             tuple(sorted(state.seen_consume_keys)),
+            tuple(sorted(state.pending_ambiguous_creates.items())),
+            tuple(sorted(state.pending_ambiguous_consumes.items())),
             state.last_get_resource_id,
             state.last_get_snapshot,
         )
@@ -673,11 +939,106 @@ class HttpApiAdapter:
     def may_reject(self, state: HttpApiState, operation: HttpApiOperation) -> bool:
         return True
 
+    @staticmethod
+    def _fault_headers(
+        base_headers: dict[str, str] | None,
+        inject_fault: HttpFault | None,
+    ) -> dict[str, str]:
+        headers = dict(base_headers or {})
+        if inject_fault is not None:
+            headers["X-Inject-Fault"] = inject_fault.value
+        return headers
+
+    @staticmethod
+    def _promote_pending_create_if_needed(
+        state: HttpApiState,
+        resource_id: str,
+    ) -> None:
+        """Promote a pending create once a subsequent op proves the resource exists."""
+        if resource_id in state.expected_resources:
+            return
+        matching_keys = [
+            key
+            for key, op in sorted(state.pending_ambiguous_creates.items())
+            if op.resource_id == resource_id
+        ]
+        if not matching_keys:
+            return
+        chosen_key = matching_keys[0]
+        op = state.pending_ambiguous_creates.pop(chosen_key)
+        state.seen_create_keys.add(chosen_key)
+        state.expected_resources[resource_id] = ResourceSnapshot(
+            resource_id=op.resource_id,
+            quota_limit=op.quota_limit,
+            used=0,
+            version=1,
+            archived=False,
+        )
+
+    def _record_ambiguous_mutation(
+        self,
+        state: HttpApiState,
+        operation: HttpApiOperation,
+        observed_after: dict[str, ResourceSnapshot],
+        *,
+        outcome: HttpApiOutcome,
+        message: str,
+        status_code: int | None = None,
+    ) -> OperationResult:
+        state.observed_resources = observed_after
+        state.last_get_resource_id = None
+        state.last_get_snapshot = None
+
+        if isinstance(operation, CreateResource):
+            if (
+                operation.idempotency_key not in state.seen_create_keys
+                and operation.resource_id not in state.expected_resources
+            ):
+                state.pending_ambiguous_creates[operation.idempotency_key] = (
+                    CreateResource(
+                        resource_id=operation.resource_id,
+                        quota_limit=operation.quota_limit,
+                        idempotency_key=operation.idempotency_key,
+                    )
+                )
+        elif isinstance(operation, ConsumeQuota):
+            key_tuple = (operation.resource_id, operation.idempotency_key)
+            existing = state.expected_resources.get(operation.resource_id)
+            has_pending_create = any(
+                op.resource_id == operation.resource_id
+                for op in state.pending_ambiguous_creates.values()
+            )
+            can_potentially_commit = (
+                (existing is not None and not existing.archived)
+                or (existing is None and has_pending_create)
+            )
+            if key_tuple not in state.seen_consume_keys and can_potentially_commit:
+                state.pending_ambiguous_consumes[key_tuple] = ConsumeQuota(
+                    resource_id=operation.resource_id,
+                    amount=operation.amount,
+                    idempotency_key=operation.idempotency_key,
+                )
+
+        details: dict[str, Any] = {
+            "ambiguous": True,
+        }
+        if status_code is not None:
+            details["status_code"] = status_code
+        return OperationResult(
+            executed=True,
+            outcome=outcome,
+            message=message,
+            details=details,
+        )
+
     def execute(
         self,
         state: HttpApiState,
         operation: HttpApiOperation,
     ) -> OperationResult:
+        is_mutating = isinstance(
+            operation, (CreateResource, ConsumeQuota, ArchiveResource)
+        )
         try:
             if isinstance(operation, CreateResource):
                 status_code, payload = self._request_json(
@@ -687,14 +1048,20 @@ class HttpApiAdapter:
                         "resource_id": operation.resource_id,
                         "quota_limit": operation.quota_limit,
                     },
-                    headers={"Idempotency-Key": operation.idempotency_key},
+                    headers=self._fault_headers(
+                        {"Idempotency-Key": operation.idempotency_key},
+                        operation.inject_fault,
+                    ),
                 )
             elif isinstance(operation, ConsumeQuota):
                 status_code, payload = self._request_json(
                     "POST",
                     f"/resources/{operation.resource_id}/consume",
                     body={"amount": operation.amount},
-                    headers={"Idempotency-Key": operation.idempotency_key},
+                    headers=self._fault_headers(
+                        {"Idempotency-Key": operation.idempotency_key},
+                        operation.inject_fault,
+                    ),
                 )
             elif isinstance(operation, ArchiveResource):
                 status_code, payload = self._request_json(
@@ -705,24 +1072,82 @@ class HttpApiAdapter:
                 status_code, payload = self._request_json(
                     "GET",
                     f"/resources/{operation.resource_id}",
+                    headers=self._fault_headers(None, operation.inject_fault),
                 )
             else:
                 raise TypeError(
                     f"Unsupported HTTP operation: {type(operation).__name__}"
                 )
+        except _HttpRequestError as exc:
+            if not exc.may_have_reached_server:
+                return OperationResult(
+                    executed=False,
+                    outcome=exc.outcome,
+                    message=f"HTTP {exc.outcome.value.lower()}: {exc}",
+                    details={"base_url": self.base_url, "error": str(exc)},
+                )
+            # Request reached the wire; probe GET /resources if server is reachable.
+            try:
+                observed_after = self._fetch_observed_resources()
+            except _HttpRequestError:
+                return OperationResult(
+                    executed=False,
+                    outcome=exc.outcome,
+                    message=f"HTTP {exc.outcome.value.lower()}: {exc}",
+                    details={"base_url": self.base_url, "error": str(exc)},
+                )
 
-            observed_after = self._fetch_observed_resources()
-        except _HttpTransportFailure as exc:
+            if is_mutating:
+                return self._record_ambiguous_mutation(
+                    state,
+                    operation,
+                    observed_after,
+                    outcome=exc.outcome,
+                    message=f"Ambiguous HTTP fault ({exc.outcome.value}): {exc}",
+                    status_code=exc.status_code,
+                )
+
+            # Read-only GET must not mutate state even on timeout/malformed body.
+            state.observed_resources = observed_after
             return OperationResult(
                 executed=False,
-                outcome=HttpApiOutcome.TRANSPORT_ERROR,
-                message=f"HTTP transport error: {exc}",
+                outcome=exc.outcome,
+                message=f"GET failed ({exc.outcome.value}): {exc}",
                 details={"base_url": self.base_url, "error": str(exc)},
             )
 
-        # Always record what the HTTP service actually reports via GET /resources.
-        # If an API rejection (4xx) secretly mutated server state, updating
-        # observed_resources lets InvariantEngine catch rejected_operation_no_state_mutation.
+        # Main request returned valid JSON; observe current resources over HTTP.
+        try:
+            observed_after = self._fetch_observed_resources()
+        except _HttpRequestError as exc:
+            return OperationResult(
+                executed=False,
+                outcome=exc.outcome,
+                message=f"Failed to observe HTTP state: {exc}",
+                details={"base_url": self.base_url, "error": str(exc)},
+            )
+
+        if status_code >= 500:
+            err_msg = str(payload.get("error", f"HTTP {status_code} server error."))
+            if is_mutating:
+                return self._record_ambiguous_mutation(
+                    state,
+                    operation,
+                    observed_after,
+                    outcome=HttpApiOutcome.SERVER_ERROR,
+                    message=f"HTTP {status_code}: {err_msg}",
+                    status_code=status_code,
+                )
+            state.observed_resources = observed_after
+            return OperationResult(
+                executed=False,
+                outcome=HttpApiOutcome.SERVER_ERROR,
+                message=f"HTTP {status_code}: {err_msg}",
+                details={"status_code": status_code},
+            )
+
+        # Refresh observed_resources for all non-5xx responses. On 4xx rejections,
+        # any unexpected server-side mutation is caught by rejected_operation_no_state_mutation.
         state.observed_resources = observed_after
 
         if status_code == 400:
@@ -741,6 +1166,26 @@ class HttpApiAdapter:
                 details={"status_code": status_code},
             )
 
+        # Validate 2xx resource payload schema strictly instead of crashing on KeyError.
+        try:
+            fetched = ResourceSnapshot.from_dict(payload.get("resource"))
+        except _HttpSchemaError as exc:
+            if is_mutating:
+                return self._record_ambiguous_mutation(
+                    state,
+                    operation,
+                    observed_after,
+                    outcome=HttpApiOutcome.MALFORMED_RESPONSE,
+                    message=f"Malformed HTTP {status_code} payload: {exc}",
+                    status_code=status_code,
+                )
+            return OperationResult(
+                executed=False,
+                outcome=HttpApiOutcome.MALFORMED_RESPONSE,
+                message=f"Malformed HTTP {status_code} GET payload: {exc}",
+                details={"status_code": status_code},
+            )
+
         is_replay = bool(payload.get("idempotent_replay", False))
         outcome = (
             HttpApiOutcome.IDEMPOTENT_REPLAY
@@ -751,6 +1196,7 @@ class HttpApiAdapter:
         if isinstance(operation, CreateResource):
             state.last_get_resource_id = None
             state.last_get_snapshot = None
+            state.pending_ambiguous_creates.pop(operation.idempotency_key, None)
             if operation.idempotency_key not in state.seen_create_keys:
                 state.seen_create_keys.add(operation.idempotency_key)
                 state.expected_resources[operation.resource_id] = ResourceSnapshot(
@@ -770,7 +1216,9 @@ class HttpApiAdapter:
         if isinstance(operation, ConsumeQuota):
             state.last_get_resource_id = None
             state.last_get_snapshot = None
+            self._promote_pending_create_if_needed(state, operation.resource_id)
             key_tuple = (operation.resource_id, operation.idempotency_key)
+            state.pending_ambiguous_consumes.pop(key_tuple, None)
             if key_tuple not in state.seen_consume_keys:
                 state.seen_consume_keys.add(key_tuple)
                 expected = state.expected_resources.get(operation.resource_id)
@@ -795,6 +1243,7 @@ class HttpApiAdapter:
         if isinstance(operation, ArchiveResource):
             state.last_get_resource_id = None
             state.last_get_snapshot = None
+            self._promote_pending_create_if_needed(state, operation.resource_id)
             expected = state.expected_resources.get(operation.resource_id)
             if expected is not None:
                 state.expected_resources[operation.resource_id] = ResourceSnapshot(
@@ -812,7 +1261,6 @@ class HttpApiAdapter:
             )
 
         # GetResource (HTTP 200)
-        fetched = ResourceSnapshot.from_dict(payload["resource"])
         state.last_get_resource_id = operation.resource_id
         state.last_get_snapshot = fetched
         return OperationResult(
@@ -824,8 +1272,61 @@ class HttpApiAdapter:
 
 
 # ---------------------------------------------------------------------------
-# 4. Domain Invariants & Optional Milestone Extractor
+# 5. Domain Invariants & Optional Milestone Extractor
 # ---------------------------------------------------------------------------
+
+
+def reachable_snapshots_for(
+    state: HttpApiState,
+    resource_id: str,
+) -> set[ResourceSnapshot | None]:
+    """Compute all valid oracle snapshots for ``resource_id`` given ambiguous ops.
+
+    When no ambiguous operations are pending for ``resource_id``, this returns
+    the singleton ``{state.expected_resources.get(resource_id)}`` — identical
+    to strict equality. When ambiguous creates or consumes are in flight, both
+    their pre-commit and post-commit effects are permissible until a retry
+    resolves the ambiguity.
+    """
+    if resource_id in state.expected_resources:
+        reachable: set[ResourceSnapshot | None] = {
+            state.expected_resources[resource_id]
+        }
+    else:
+        reachable = {None}
+        for op in state.pending_ambiguous_creates.values():
+            if op.resource_id == resource_id:
+                reachable.add(
+                    ResourceSnapshot(
+                        resource_id=op.resource_id,
+                        quota_limit=op.quota_limit,
+                        used=0,
+                        version=1,
+                        archived=False,
+                    )
+                )
+
+    pending_consumes = [
+        op
+        for (rid, _), op in sorted(state.pending_ambiguous_consumes.items())
+        if rid == resource_id
+    ]
+    for pending_op in pending_consumes:
+        next_reachable = set(reachable)
+        for snap in reachable:
+            if snap is not None and snap.used + pending_op.amount <= snap.quota_limit:
+                next_reachable.add(
+                    ResourceSnapshot(
+                        resource_id=snap.resource_id,
+                        quota_limit=snap.quota_limit,
+                        used=snap.used + pending_op.amount,
+                        version=snap.version + 1,
+                        archived=snap.archived,
+                    )
+                )
+        reachable = next_reachable
+
+    return reachable
 
 
 def check_quota_within_bounds(state: HttpApiState) -> InvariantViolation | None:
@@ -852,35 +1353,46 @@ def check_quota_within_bounds(state: HttpApiState) -> InvariantViolation | None:
 def check_observed_matches_expected_oracle(
     state: HttpApiState,
 ) -> InvariantViolation | None:
-    """Observed HTTP service state must agree with the idempotent client oracle."""
-    if state.observed_resources != state.expected_resources:
-        return InvariantViolation(
-            invariant_name="observed_matches_expected_oracle",
-            message="Observed HTTP service state diverged from client reference oracle.",
-            details={
-                "observed": {
-                    rid: snap.to_dict()
-                    for rid, snap in sorted(state.observed_resources.items())
+    """Observed HTTP service state must agree with the fault-aware client oracle."""
+    all_resource_ids = sorted(
+        set(state.observed_resources.keys())
+        | set(state.expected_resources.keys())
+        | {op.resource_id for op in state.pending_ambiguous_creates.values()}
+        | {rid for rid, _ in state.pending_ambiguous_consumes.keys()}
+    )
+    for rid in all_resource_ids:
+        observed = state.observed_resources.get(rid)
+        allowed = reachable_snapshots_for(state, rid)
+        if observed not in allowed:
+            return InvariantViolation(
+                invariant_name="observed_matches_expected_oracle",
+                message="Observed HTTP service state diverged from client reference oracle.",
+                details={
+                    "resource_id": rid,
+                    "observed": {
+                        key: snap.to_dict()
+                        for key, snap in sorted(state.observed_resources.items())
+                    },
+                    "expected": {
+                        key: snap.to_dict()
+                        for key, snap in sorted(state.expected_resources.items())
+                    },
                 },
-                "expected": {
-                    rid: snap.to_dict()
-                    for rid, snap in sorted(state.expected_resources.items())
-                },
-            },
-        )
+            )
     return None
 
 
 def check_read_your_writes_consistency(
     state: HttpApiState,
 ) -> InvariantViolation | None:
-    """GET /resources/{id} must match the observed and expected resource state."""
+    """GET /resources/{id} must match the observed resource and a valid oracle state."""
     rid = state.last_get_resource_id
     if rid is None:
         return None
     observed = state.observed_resources.get(rid)
-    expected = state.expected_resources.get(rid)
-    if state.last_get_snapshot != observed or state.last_get_snapshot != expected:
+    allowed = reachable_snapshots_for(state, rid)
+    if state.last_get_snapshot != observed or state.last_get_snapshot not in allowed:
+        expected = state.expected_resources.get(rid)
         return InvariantViolation(
             invariant_name="read_your_writes_consistency",
             message=f"GET /resources/{rid} returned stale or inconsistent state.",
@@ -931,8 +1443,20 @@ class HttpApiMilestoneExtractor:
 
 
 # ---------------------------------------------------------------------------
-# 5. Custom InvariantStateMachine Driving the HTTP Service
+# 6. Custom InvariantStateMachine Driving the HTTP Service
 # ---------------------------------------------------------------------------
+
+
+_CONSUME_FAULT_CHOICES: tuple[HttpFault | None, ...] = (
+    None,
+    None,
+    HttpFault.TIMEOUT_AFTER_COMMIT,
+    HttpFault.DISCONNECT_AFTER_COMMIT,
+    HttpFault.SERVER_ERROR_BEFORE_COMMIT,
+    HttpFault.SERVER_ERROR_AFTER_COMMIT,
+    HttpFault.MALFORMED_BODY_BEFORE_COMMIT,
+    HttpFault.MALFORMED_BODY_AFTER_COMMIT,
+)
 
 
 class HttpApiStateMachine(InvariantStateMachine):
@@ -944,11 +1468,18 @@ class HttpApiStateMachine(InvariantStateMachine):
     ``server_base_url`` is ``None``, the machine starts a dedicated ephemeral
     local server in ``create_engine()`` and stops it deterministically in
     ``teardown()``.
+
+    Set ``enable_fault_injection=True`` to inject deterministic per-operation
+    HTTP faults (timeouts, disconnects, 5xx errors, malformed bodies) into
+    ``ConsumeQuota`` calls and exercise idempotent retries.
     """
 
     scenario_name: str = "http_quota_api"
     server_base_url: str | None = None
     ignore_idempotency_key_bug: bool = False
+    enable_fault_injection: bool = False
+    adapter_timeout_seconds: float = 0.25
+    fault_timeout_delay_seconds: float = 0.35
     engine: InvariantEngine[HttpApiState, HttpApiOperation]
 
     def __init__(self) -> None:
@@ -963,11 +1494,13 @@ class HttpApiStateMachine(InvariantStateMachine):
         else:
             self._owned_server = LocalQuotaHttpServer(
                 ignore_idempotency_key_bug=self.ignore_idempotency_key_bug,
+                fault_timeout_delay_seconds=self.fault_timeout_delay_seconds,
             ).start()
             base_url = self._owned_server.base_url
 
         adapter: SystemAdapter[HttpApiState, HttpApiOperation] = HttpApiAdapter(
             base_url=base_url,
+            timeout_seconds=self.adapter_timeout_seconds,
         )
         if self.server_base_url is not None:
             adapter.reset_remote_service()  # type: ignore[attr-defined]
@@ -1009,18 +1542,32 @@ class HttpApiStateMachine(InvariantStateMachine):
     @rule(
         res_idx=st.integers(min_value=0, max_value=7),
         amount=st.sampled_from([1, 2, 4, 6]),
+        fault_idx=st.integers(min_value=0, max_value=len(_CONSUME_FAULT_CHOICES) - 1),
     )
-    def consume_quota(self, res_idx: int, amount: int) -> None:
+    def consume_quota(self, res_idx: int, amount: int, fault_idx: int) -> None:
         ids = sorted(self.engine.state.observed_resources.keys())
         resource_id = ids[res_idx % len(ids)]
+        inject_fault = (
+            _CONSUME_FAULT_CHOICES[fault_idx]
+            if self.enable_fault_injection
+            else None
+        )
         op = ConsumeQuota(
             resource_id=resource_id,
             amount=amount,
             idempotency_key=self._next_key("consume"),
+            inject_fault=inject_fault,
         )
         entry = self.execute(op)
         if entry.result.executed:
-            self._consume_history.append(op)
+            # Store clean retry command with the same Idempotency-Key (no injected fault).
+            self._consume_history.append(
+                ConsumeQuota(
+                    resource_id=op.resource_id,
+                    amount=op.amount,
+                    idempotency_key=op.idempotency_key,
+                )
+            )
 
     @precondition(lambda self: bool(self._consume_history))
     @rule(retry_idx=st.integers(min_value=0, max_value=15))
@@ -1049,6 +1596,9 @@ def build_http_state_machine(
     scenario_name: str,
     server_base_url: str | None = None,
     ignore_idempotency_key_bug: bool = False,
+    enable_fault_injection: bool = False,
+    adapter_timeout_seconds: float = 0.25,
+    fault_timeout_delay_seconds: float = 0.35,
 ) -> type[HttpApiStateMachine]:
     """Create a configured ``HttpApiStateMachine`` subclass bound to a server."""
 
@@ -1059,11 +1609,16 @@ def build_http_state_machine(
     ConfiguredHttpApiStateMachine.scenario_name = scenario_name
     ConfiguredHttpApiStateMachine.server_base_url = server_base_url
     ConfiguredHttpApiStateMachine.ignore_idempotency_key_bug = ignore_idempotency_key_bug
+    ConfiguredHttpApiStateMachine.enable_fault_injection = enable_fault_injection
+    ConfiguredHttpApiStateMachine.adapter_timeout_seconds = adapter_timeout_seconds
+    ConfiguredHttpApiStateMachine.fault_timeout_delay_seconds = (
+        fault_timeout_delay_seconds
+    )
     return ConfiguredHttpApiStateMachine
 
 
 # ---------------------------------------------------------------------------
-# 6. End-to-End Exploration, Bug Discovery, and Deterministic HTTP Replay
+# 7. End-to-End Exploration, Fault Injection, Bug Discovery, and Replay
 # ---------------------------------------------------------------------------
 
 
@@ -1077,6 +1632,10 @@ class HttpDemoResults:
     fixed_replay: ExecutionReport[HttpApiState, HttpApiOperation]
     passing_http_requests: int
     buggy_http_requests: int
+    fault_passing_run: StatefulTestResult | None = None
+    fault_buggy_discovery: StatefulTestResult | None = None
+    fault_buggy_replay: ExecutionReport[HttpApiState, HttpApiOperation] | None = None
+    fault_fixed_replay: ExecutionReport[HttpApiState, HttpApiOperation] | None = None
 
 
 def replay_http_sequence(
@@ -1084,14 +1643,20 @@ def replay_http_sequence(
     *,
     ignore_idempotency_key_bug: bool,
     scenario_name: str = "http_quota_replay",
+    adapter_timeout_seconds: float = 0.06,
+    fault_timeout_delay_seconds: float = 0.14,
 ) -> ExecutionReport[HttpApiState, HttpApiOperation]:
     """Deterministically replay a captured operation sequence against a fresh HTTP server."""
     with LocalQuotaHttpServer(
         ignore_idempotency_key_bug=ignore_idempotency_key_bug,
+        fault_timeout_delay_seconds=fault_timeout_delay_seconds,
     ) as server:
         engine = InvariantEngine(
             initial_state=HttpApiState(),
-            adapter=HttpApiAdapter(base_url=server.base_url),
+            adapter=HttpApiAdapter(
+                base_url=server.base_url,
+                timeout_seconds=adapter_timeout_seconds,
+            ),
             invariants=HTTP_API_INVARIANTS,
             scenario_name=scenario_name,
         )
@@ -1104,7 +1669,7 @@ def run_demo(
     max_examples: int = 25,
     stateful_step_count: int = 12,
 ) -> HttpDemoResults:
-    """Run passing HTTP exploration, buggy discovery + shrinking, and replay."""
+    """Run passing HTTP exploration, buggy discovery, fault injection, and replay."""
     extractor: MilestoneExtractor = HttpApiMilestoneExtractor()
 
     with LocalQuotaHttpServer(ignore_idempotency_key_bug=False) as healthy_server:
@@ -1151,6 +1716,60 @@ def run_demo(
         scenario_name="http_quota_api_fixed_replay",
     )
 
+    # Stage 4: Deterministic fault injection (timeouts, disconnects, 5xx, malformed bodies)
+    with LocalQuotaHttpServer(
+        ignore_idempotency_key_bug=False,
+        fault_timeout_delay_seconds=0.12,
+    ) as fault_healthy_server:
+        fault_healthy_machine = build_http_state_machine(
+            scenario_name="http_quota_api_fault_resilient",
+            server_base_url=fault_healthy_server.base_url,
+            enable_fault_injection=True,
+            adapter_timeout_seconds=0.05,
+            fault_timeout_delay_seconds=0.12,
+        )
+        fault_passing_run = run_stateful_test(
+            fault_healthy_machine,
+            max_examples=max(10, max_examples // 2),
+            stateful_step_count=stateful_step_count,
+            seed=seed,
+        )
+
+    with LocalQuotaHttpServer(
+        ignore_idempotency_key_bug=True,
+        fault_timeout_delay_seconds=0.12,
+    ) as fault_buggy_server:
+        fault_buggy_machine = build_http_state_machine(
+            scenario_name="http_quota_api_fault_bug",
+            server_base_url=fault_buggy_server.base_url,
+            enable_fault_injection=True,
+            adapter_timeout_seconds=0.05,
+            fault_timeout_delay_seconds=0.12,
+        )
+        fault_buggy_discovery = run_stateful_test(
+            fault_buggy_machine,
+            max_examples=max(max_examples, 30),
+            stateful_step_count=stateful_step_count,
+            seed=seed,
+        )
+
+    if fault_buggy_discovery.failure_report is None:
+        raise RuntimeError(
+            "Expected fault-injected buggy HTTP server to violate oracle invariant."
+        )
+
+    fault_seq = fault_buggy_discovery.failure_report.operation_sequence
+    fault_buggy_replay = replay_http_sequence(
+        fault_seq,
+        ignore_idempotency_key_bug=True,
+        scenario_name="http_quota_api_fault_buggy_replay",
+    )
+    fault_fixed_replay = replay_http_sequence(
+        fault_seq,
+        ignore_idempotency_key_bug=False,
+        scenario_name="http_quota_api_fault_fixed_replay",
+    )
+
     return HttpDemoResults(
         passing_run=passing_run,
         buggy_discovery=buggy_discovery,
@@ -1158,6 +1777,10 @@ def run_demo(
         fixed_replay=fixed_replay,
         passing_http_requests=passing_http_requests,
         buggy_http_requests=buggy_http_requests,
+        fault_passing_run=fault_passing_run,
+        fault_buggy_discovery=fault_buggy_discovery,
+        fault_buggy_replay=fault_buggy_replay,
+        fault_fixed_replay=fault_fixed_replay,
     )
 
 
@@ -1212,6 +1835,44 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"Replay on fixed HTTP server -> passed={results.fixed_replay.passed} "
         f"(steps={results.fixed_replay.steps_executed}, violation={fixed_inv})"
     )
+
+    if (
+        results.fault_passing_run is not None
+        and results.fault_buggy_discovery is not None
+        and results.fault_buggy_replay is not None
+        and results.fault_fixed_replay is not None
+    ):
+        print("\n=== 4. Deterministic Fault Injection & Replay ===")
+        print(
+            f"Healthy server under faults -> passed={results.fault_passing_run.passed}"
+        )
+        if results.fault_passing_run.metrics is not None:
+            print(
+                "Observed outcomes under faults:",
+                results.fault_passing_run.metrics.outcome_counts,
+            )
+        fault_bug_inv = (
+            results.fault_buggy_discovery.failure_report.violated_invariant.invariant_name
+            if results.fault_buggy_discovery.failure_report is not None
+            else None
+        )
+        fault_seq_len = (
+            len(results.fault_buggy_discovery.failure_report.operation_sequence)
+            if results.fault_buggy_discovery.failure_report is not None
+            else 0
+        )
+        print(
+            f"Buggy server under faults -> passed={results.fault_buggy_discovery.passed} "
+            f"(shrunk_steps={fault_seq_len}, violation={fault_bug_inv})"
+        )
+        print(
+            f"Fault replay on buggy server -> passed={results.fault_buggy_replay.passed} "
+            f"(steps={results.fault_buggy_replay.steps_executed})"
+        )
+        print(
+            f"Fault replay on fixed server -> passed={results.fault_fixed_replay.passed} "
+            f"(steps={results.fault_fixed_replay.steps_executed})"
+        )
 
     return 0
 
