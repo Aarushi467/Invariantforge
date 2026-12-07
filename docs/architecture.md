@@ -29,6 +29,11 @@ Generic Core (zero top-level e-commerce imports):
   __init__.py  -> Eagerly exports the generic core; lazily exposes legacy
                   e-commerce and artifact symbols via PEP 562 __getattr__
 
+Opt-in External Integration Layer (zero domain imports, not loaded by core):
+  http_adapter.py -> Reusable stdlib HTTP JSON client (HttpJsonClient),
+                     declarative HttpRequest/HttpResponse, HttpOutcome taxonomy,
+                     and SystemAdapter-compatible BaseHttpApiAdapter
+
 E-Commerce Reference Domain:
   domains/ecommerce/
     __init__.py      -> Cohesive reference-domain public entry point
