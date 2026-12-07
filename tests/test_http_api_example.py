@@ -394,6 +394,7 @@ def test_http_example_and_generic_core_maintain_clean_import_boundaries() -> Non
     assert internal_imports == {
         "invariantforge.adapter",
         "invariantforge.engine",
+        "invariantforge.http_adapter",
         "invariantforge.metrics",
         "invariantforge.runner",
     }
@@ -460,6 +461,7 @@ print(json.dumps({{
         "invariantforge",
         "invariantforge.adapter",
         "invariantforge.engine",
+        "invariantforge.http_adapter",
         "invariantforge.metrics",
         "invariantforge.runner",
     }

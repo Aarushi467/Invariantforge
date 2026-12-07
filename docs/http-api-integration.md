@@ -1,12 +1,17 @@
 # HTTP API Integration Guide
 
-InvariantForge's generic core (`adapter`, `metrics`, `runner`, and `engine`)
-has zero HTTP or e-commerce dependencies. This guide explains how
-[examples/http_api_domain.py](../examples/http_api_domain.py) drives a real
-local HTTP service through the existing generic `SystemAdapter` and
-`InvariantStateMachine` contracts.
+InvariantForge's non-HTTP generic core (`adapter`, `metrics`, `runner`, and
+`engine`) has zero HTTP or e-commerce dependencies. For testing external HTTP
+services, InvariantForge provides an opt-in, stdlib-only integration module at
+[src/invariantforge/http_adapter.py](../src/invariantforge/http_adapter.py)
+containing `HttpJsonClient`, `HttpRequest`, `HttpResponse`, `HttpOutcome`,
+`HttpRequestError`, `HttpResponseSchemaError`, and `BaseHttpApiAdapter`.
 
-## Run the Reference Example
+This guide explains the reusable HTTP adapter layer, how
+[examples/http_api_domain.py](../examples/http_api_domain.py) builds a quota
+service adapter on top of it, and how to adapt another external HTTP API.
+
+## Run the Reference Example & Tests
 
 From the repository root:
 
@@ -18,6 +23,12 @@ Or pass an explicit seed:
 
 ```bash
 .venv/bin/python examples/http_api_domain.py --seed 42
+```
+
+To run the HTTP adapter and reference-example test suites:
+
+```bash
+.venv/bin/pytest -v tests/test_http_adapter.py tests/test_http_api_example.py
 ```
 
 The script runs four stages using Python's standard library (`http.server` and
@@ -40,6 +51,18 @@ The script runs four stages using Python's standard library (`http.server` and
    with zero oracle false positives while the buggy server fails, shrinks, and
    replays deterministically.
 
+## Reusable HTTP Layer vs. Domain-Specific Responsibilities
+
+`src/invariantforge/http_adapter.py` separates reusable HTTP transport and
+protocol classification from domain-specific schemas and oracles:
+
+| Responsibility | Reusable (`invariantforge.http_adapter`) | Domain Subclass (e.g. `examples/http_api_domain.py`) |
+| --- | --- | --- |
+| Transport & JSON framing | `HttpJsonClient` (`http://`/`https://`, base path prefix, `default_headers`, timeouts, `204 No Content`, strict JSON object decoding, socket cleanup) | Supplies `base_url`, `timeout_seconds`, and per-request headers/bodies via `build_request()` |
+| Error & status routing | `BaseHttpApiAdapter.execute()` classifies connection failures, timeouts, malformed JSON, `400` (`PRECONDITION_FAILED`), `4xx`/`3xx` (`API_REJECTED`), `5xx` (`SERVER_ERROR`), and `2xx` | Optionally overrides `classify_error_status()` or `handle_api_rejection()` |
+| Ambiguous fault handling | Tracks `may_have_reached_server` and routes mutating faults (`TIMEOUT`, `TRANSPORT_ERROR`, `5xx`, malformed/schema errors) through `handle_ambiguous_fault()` | Tracks domain-specific pending ambiguous operations and oracle reconciliation |
+| State, oracle & invariants | Calls optional `observe_state()` / `apply_observed_state()` hooks so `InvariantEngine` catches illegal `4xx` mutations | Defines state/op dataclasses, `snapshot()`, `fingerprint()`, response parsing (`HttpResponseSchemaError`), `handle_success()`, invariants, and state-machine rules |
+
 ## How the Generic Runner Interacts with HTTP
 
 ```text
@@ -53,8 +76,8 @@ HttpApiStateMachine (InvariantStateMachine)
    └── teardown()       ──► record transition metrics + stop any owned server
    │
    ▼
-HttpApiAdapter (SystemAdapter)
-   └── http.client.HTTPConnection ──► real HTTP requests to LocalQuotaHttpServer
+HttpApiAdapter (BaseHttpApiAdapter[HttpApiState, HttpApiOperation] -> SystemAdapter)
+   └── HttpJsonClient (http.client) ──► real HTTP requests to LocalQuotaHttpServer
 ```
 
 - **No direct server mutation**: `HttpApiAdapter` never touches server Python
@@ -74,8 +97,9 @@ HttpApiAdapter (SystemAdapter)
 
 ## Separating Transport Errors, Faults, API Rejections, and Successes
 
-`HttpApiOutcome` separates failures by layer so metrics, oracle reconciliation,
-and invariant checks remain accurate:
+`HttpOutcome` (exported from `invariantforge.http_adapter`, aliased as
+`HttpApiOutcome` in the quota example) separates failures by layer so metrics,
+oracle reconciliation, and invariant checks remain accurate:
 
 | Outcome | Trigger | `executed` | State handling |
 | --- | --- | --- | --- |
@@ -133,21 +157,30 @@ threads, or cross-example state:
 
 ## Adapting Your Own HTTP API
 
-To test your own HTTP service with InvariantForge:
+To test a different external HTTP JSON service with InvariantForge (see the
+Feature Flags API adapter in [tests/test_http_adapter.py](../tests/test_http_adapter.py)
+for a complete ~45-line second-domain example):
 
 1. **Target a disposable local or test instance**: Provide a deterministic way
    to reset state between Hypothesis examples (e.g., a test reset endpoint,
    per-run namespace/tenant ID, or ephemeral local server process).
-2. **Define typed operation dataclasses**: Create frozen dataclasses with
-   `to_dict()` for each endpoint action you want Hypothesis to sequence.
-3. **Implement `SystemAdapter`**:
-   - Map operations to HTTP requests using `http.client` (or your preferred
-     HTTP library in your own repository).
-   - Classify transport errors vs. `4xx` rejections vs. `2xx` successes into
-     `OperationResult`.
-   - Populate your observed state dataclass from API responses (and optionally
-     a lightweight client-side reference model for idempotency or consistency
-     checks).
+2. **Define typed operation and state dataclasses**: Create frozen operation
+   dataclasses and a state dataclass implementing `to_dict()` for JSON-safe
+   failure reports.
+3. **Subclass `BaseHttpApiAdapter[StateT, OpT]`**:
+   - Pass `base_url` (including any path prefix such as `http://host:port/api/v1`),
+     `timeout_seconds`, and optional `default_headers` (such as auth headers) to
+     `super().__init__(...)`.
+   - Implement `snapshot(state)` and `fingerprint(state)`.
+   - Implement `build_request(state, operation)` returning an `HttpRequest`
+     (`method`, `path`, optional `body`, `headers`, `mutating`).
+   - Implement `handle_success(state, operation, response, observed)` to parse
+     domain `2xx` payloads (raising `HttpResponseSchemaError` if required fields
+     are missing or malformed) and update your domain oracle.
+   - Optionally override `observe_state()` and `apply_observed_state()` to fetch
+     remote state after each step (enabling automatic detection of illegal `4xx`
+     mutations), and `handle_ambiguous_fault()` if your oracle tracks in-flight
+     ambiguous mutations.
 4. **Write domain invariants**: Implement plain
    `(state) -> InvariantViolation | None` functions checking business bounds,
    oracle agreement, or read-your-writes guarantees.
