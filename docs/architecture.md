@@ -29,10 +29,13 @@ Generic Core (zero top-level e-commerce imports):
   __init__.py  -> Eagerly exports the generic core; lazily exposes legacy
                   e-commerce and artifact symbols via PEP 562 __getattr__
 
-Opt-in External Integration Layer (zero domain imports, not loaded by core):
+Opt-in External & Concurrency Layers (zero domain imports, not loaded by core):
   http_adapter.py -> Reusable stdlib HTTP JSON client (HttpJsonClient),
                      declarative HttpRequest/HttpResponse, HttpOutcome taxonomy,
                      and SystemAdapter-compatible BaseHttpApiAdapter
+  concurrency.py  -> Reusable stdlib multi-threaded concurrency engine
+                     (ConcurrentBatch, ConcurrentEngine, HistoryInvariantCheck,
+                     run_concurrent_trials, replay_concurrent_plan)
 
 E-Commerce Reference Domain:
   domains/ecommerce/
@@ -340,6 +343,4 @@ every run):
 - Configurable generation policies or comparative baseline benchmarks.
 - Execution against live HTTP APIs, real payment gateways, or relational
   databases.
-- Concurrent or interleaved multi-threaded/async race-condition scheduling.
-- Live network fault injection or dynamic loading of external API
-  specifications.
+- Dynamic loading of external OpenAPI/JSON schemas or distributed fault proxies.
