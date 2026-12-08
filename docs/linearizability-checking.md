@@ -130,8 +130,8 @@ Following Herlihy & Wing semantics, operations without a confirmed result
   states may hit `max_search_states` and return `INCONCLUSIVE`. Keep concurrent
   batches focused (e.g., 2–6 operations) or refine `fingerprint()` to collapse
   irrelevant state fields.
-- **Controlled deterministic interleaving is Phase 11, not Phase 10**: Phase 10
-  deterministically checks recorded concurrent histories, while multi-threaded
-  execution in `ConcurrentEngine` remains OS-scheduled. Cooperative
-  deterministic schedule exploration and exact-schedule replay are planned as a
-  separate Phase 11 milestone.
+- **Cooperative controlled interleaving**: `ConcurrentEngine` execution in
+  `concurrency.py` remains OS-scheduled; for deterministic cooperative
+  interleaving exploration and exact-schedule replay with built-in
+  `LinearizabilityEvent` integration, use `invariantforge.scheduler` (see
+  [docs/cooperative-scheduling.md](cooperative-scheduling.md)).

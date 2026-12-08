@@ -59,8 +59,11 @@ not — is essential for writing reliable concurrency tests:
 ### Scheduling & Exact-Plan Replay
 
 - **Synchronized start only**: `threading.Barrier` synchronizes worker start
-  only. There is **no** controlled cooperative or bytecode thread scheduler;
+  only. There is **no** controlled OS thread scheduler in `concurrency.py`;
   the OS and Python runtime (including the GIL) govern the actual interleaving.
+  For single-threaded deterministic interleaving and exact-schedule replay on
+  cooperatively instrumented Python adapters, see
+  [docs/cooperative-scheduling.md](cooperative-scheduling.md).
 - **Seeded plans vs. execution order**: Seeded plan generation (`seed=...`
   with `plan_factory(rng)`) is deterministic, whereas concurrent execution
   order across threads is **not** guaranteed deterministic.

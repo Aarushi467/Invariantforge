@@ -40,6 +40,9 @@ Opt-in External & Concurrency Layers (zero domain imports, not loaded by core):
                         (LinearizabilityEvent, LinearizabilityStatus,
                         check_linearizability, events_from_concurrent_history,
                         make_linearizability_invariant)
+  scheduler.py       -> Opt-in cooperative controlled interleaving scheduler
+                        (YieldPoint, CooperativeAdapter, Schedule, run_schedule,
+                        replay_schedule, explore_schedules)
 
 E-Commerce Reference Domain:
   domains/ecommerce/
