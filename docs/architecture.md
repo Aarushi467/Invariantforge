@@ -33,9 +33,13 @@ Opt-in External & Concurrency Layers (zero domain imports, not loaded by core):
   http_adapter.py -> Reusable stdlib HTTP JSON client (HttpJsonClient),
                      declarative HttpRequest/HttpResponse, HttpOutcome taxonomy,
                      and SystemAdapter-compatible BaseHttpApiAdapter
-  concurrency.py  -> Reusable stdlib multi-threaded concurrency engine
-                     (ConcurrentBatch, ConcurrentEngine, HistoryInvariantCheck,
-                     run_concurrent_trials, replay_concurrent_plan)
+  concurrency.py     -> Reusable stdlib multi-threaded concurrency engine
+                        (ConcurrentBatch, ConcurrentEngine, HistoryInvariantCheck,
+                        run_concurrent_trials, replay_concurrent_plan)
+  linearizability.py -> Opt-in history-based linearizability checker
+                        (LinearizabilityEvent, LinearizabilityStatus,
+                        check_linearizability, events_from_concurrent_history,
+                        make_linearizability_invariant)
 
 E-Commerce Reference Domain:
   domains/ecommerce/

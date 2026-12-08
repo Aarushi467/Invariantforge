@@ -93,12 +93,15 @@ not — is essential for writing reliable concurrency tests:
 - `WorkerOutcome.start_order` and `finish_order` record harness-observed order
   around `adapter.execute()`, **not** the SUT's internal commit or
   linearization order.
-- Built-in linearizability checking is **not** implemented. A
-  `HistoryInvariantCheck` must **not** assume `worker_outcomes` represents a
-  valid serialized history for non-commutative concurrent operations. Use
-  order-independent checks (such as total-sum conservation or disjoint keys) or
-  implement a dedicated linearizability-aware oracle for non-commutative
-  operations.
+- `WorkerOutcome.invoke_seq` and `response_seq` record invocation and response
+  boundaries from a single engine-wide monotonic sequence counter for real-time
+  precedence extraction.
+- A plain `HistoryInvariantCheck` must **not** assume `worker_outcomes`
+  represents a valid serialized history for non-commutative concurrent
+  operations. Use order-independent checks (such as total-sum conservation or
+  disjoint keys) or plug in InvariantForge's opt-in history-based
+  linearizability checker (`invariantforge.linearizability`, see
+  [docs/linearizability-checking.md](linearizability-checking.md)).
 
 ## Testing External HTTP / Network Services Concurrently
 

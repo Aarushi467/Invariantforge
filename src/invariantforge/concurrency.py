@@ -103,6 +103,8 @@ class WorkerOutcome(Generic[OpT]):
     start_order: int | None = None
     finish_order: int | None = None
     timed_out: bool = False
+    invoke_seq: int | None = None
+    response_seq: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable representation of this worker outcome."""
@@ -114,6 +116,8 @@ class WorkerOutcome(Generic[OpT]):
             "start_order": self.start_order,
             "finish_order": self.finish_order,
             "timed_out": self.timed_out,
+            "invoke_seq": self.invoke_seq,
+            "response_seq": self.response_seq,
         }
 
 
@@ -345,6 +349,14 @@ class ConcurrentEngine(Generic[StateT, OpT]):
         self.history: list[ConcurrentStepEntry[OpT]] = []
         self.plan_history: list[PlanStep[OpT]] = []
         self.failure_report: ConcurrentFailureReport[StateT, OpT] | None = None
+        self._event_seq_lock = threading.Lock()
+        self._event_seq: int = 0
+
+    def _next_event_seq(self) -> int:
+        """Advance and return the engine-wide monotonic invocation/response clock."""
+        with self._event_seq_lock:
+            self._event_seq += 1
+            return self._event_seq
 
     @property
     def has_failed(self) -> bool:
@@ -391,6 +403,7 @@ class ConcurrentEngine(Generic[StateT, OpT]):
         result: OperationResult | None = None
         error_msg: str | None = None
 
+        invoke_seq = self._next_event_seq()
         try:
             result = self.adapter.execute(self.state, operation)
         except Exception as exc:
@@ -404,6 +417,7 @@ class ConcurrentEngine(Generic[StateT, OpT]):
                     details={"operation": operation.to_dict(), "error": error_msg},
                 )
             )
+        response_seq = self._next_event_seq()
 
         if result is not None and not result.executed and pre_fp is not None:
             post_fp = self.adapter.fingerprint(self.state)
@@ -434,6 +448,8 @@ class ConcurrentEngine(Generic[StateT, OpT]):
                     error=error_msg,
                     start_order=1,
                     finish_order=1,
+                    invoke_seq=invoke_seq,
+                    response_seq=response_seq,
                 ),
             ),
         )
@@ -466,6 +482,7 @@ class ConcurrentEngine(Generic[StateT, OpT]):
         finish_seq = 0
         outcomes: list[WorkerOutcome[OpT] | None] = [None] * worker_count
         barrier_broken: list[bool] = [False] * worker_count
+        invoke_seqs: list[int | None] = [None] * worker_count
 
         worker_states: list[StateT] = (
             [self.adapter.snapshot(self.state) for _ in range(worker_count)]
@@ -493,9 +510,13 @@ class ConcurrentEngine(Generic[StateT, OpT]):
                 start_seq += 1
                 start_order = start_seq
 
+            invoke_seq = self._next_event_seq()
+            invoke_seqs[worker_id] = invoke_seq
+
             try:
                 res = self.adapter.execute(worker_state, op)
             except Exception as exc:
+                response_seq = self._next_event_seq()
                 with order_lock:
                     finish_seq += 1
                     finish_order = finish_seq
@@ -506,9 +527,12 @@ class ConcurrentEngine(Generic[StateT, OpT]):
                     error=f"{type(exc).__name__}: {exc}",
                     start_order=start_order,
                     finish_order=finish_order,
+                    invoke_seq=invoke_seq,
+                    response_seq=response_seq,
                 )
                 return
 
+            response_seq = self._next_event_seq()
             with order_lock:
                 finish_seq += 1
                 finish_order = finish_seq
@@ -519,6 +543,8 @@ class ConcurrentEngine(Generic[StateT, OpT]):
                 error=None,
                 start_order=start_order,
                 finish_order=finish_order,
+                invoke_seq=invoke_seq,
+                response_seq=response_seq,
             )
 
         threads = [
@@ -567,6 +593,8 @@ class ConcurrentEngine(Generic[StateT, OpT]):
                             "still be executing)."
                         ),
                         timed_out=True,
+                        invoke_seq=invoke_seqs[idx],
+                        response_seq=None,
                     )
                 )
             else:
