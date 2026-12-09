@@ -78,6 +78,10 @@ replayed = replay_schedule(
 assert not replayed.passed
 ```
 
+To persist a minimized failing schedule as a portable v1.0 JSON file and replay
+it later, pass `shrunk` to `counterexample_from_shrink_result()` (see
+[docs/counterexample-artifacts.md](counterexample-artifacts.md)).
+
 ## Failure Predicates & Preserving Failure Identity
 
 Shrinking can accidentally turn one bug into a completely different failure

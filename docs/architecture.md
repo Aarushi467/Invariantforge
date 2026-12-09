@@ -46,6 +46,9 @@ Opt-in External & Concurrency Layers (zero domain imports, not loaded by core):
   shrinking.py       -> Opt-in generic cooperative schedule shrinking
                         (FailureSignature, ShrinkResult, shrink_schedule,
                         shrink_failure_result, failure identity predicates)
+  counterexample.py  -> Opt-in generic versioned ("1.0") portable counterexample
+                        artifacts for cooperative schedules (save, load, strict
+                        validation, and strict replay)
 
 E-Commerce Reference Domain:
   domains/ecommerce/

@@ -40,7 +40,7 @@ and schedule shrinking:
 - **HTTP API adapter & fault-injection example**: [docs/http-api-integration.md](docs/http-api-integration.md), [examples/http_api_domain.py](examples/http_api_domain.py)
 - **Threaded concurrency testing**: [docs/concurrency-testing.md](docs/concurrency-testing.md), [examples/concurrency_race_domain.py](examples/concurrency_race_domain.py)
 - **History-based linearizability checking**: [docs/linearizability-checking.md](docs/linearizability-checking.md), [examples/linearizability_cas_domain.py](examples/linearizability_cas_domain.py)
-- **Cooperative controlled interleaving & schedule shrinking**: [docs/cooperative-scheduling.md](docs/cooperative-scheduling.md), [docs/cooperative-schedule-shrinking.md](docs/cooperative-schedule-shrinking.md), [examples/cooperative_counter_domain.py](examples/cooperative_counter_domain.py)
+- **Cooperative controlled interleaving, shrinking & portable artifacts**: [docs/cooperative-scheduling.md](docs/cooperative-scheduling.md), [docs/cooperative-schedule-shrinking.md](docs/cooperative-schedule-shrinking.md), [docs/counterexample-artifacts.md](docs/counterexample-artifacts.md), [examples/cooperative_counter_domain.py](examples/cooperative_counter_domain.py), [examples/counterexample_artifact_domain.py](examples/counterexample_artifact_domain.py)
 
 Run the examples from the repository root:
 
@@ -50,6 +50,7 @@ Run the examples from the repository root:
 .venv/bin/python examples/concurrency_race_domain.py
 .venv/bin/python examples/linearizability_cas_domain.py
 .venv/bin/python examples/cooperative_counter_domain.py
+.venv/bin/python examples/counterexample_artifact_domain.py
 ```
 
 ## Architecture
