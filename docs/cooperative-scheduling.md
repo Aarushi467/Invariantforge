@@ -23,7 +23,7 @@ To run the focused scheduler test suite:
 
 [examples/cooperative_counter_domain.py](../examples/cooperative_counter_domain.py)
 models a shared counter with **zero OS threads and zero `time.sleep()` calls**,
-running four stages:
+running five stages:
 
 1. **Unsafe counter exploration**: Explores cooperative interleavings of two
    `Increment` operations that yield at `"after_read"` and `"after_compute"`,
@@ -38,6 +38,10 @@ running four stages:
 4. **Safe cooperative-lock exploration**: Explores all 6 reachable schedules of
    a cooperatively locked counter (`complete=True`, `passed=True`, every
    schedule proven `LINEARIZABLE`).
+5. **Schedule shrinking & minimized replay**: Discovers an 8-decision failing
+   schedule on a 4-operation workload and shrinks it to a 6-decision 1-minimal
+   counterexample via `invariantforge.shrinking` (see
+   [docs/cooperative-schedule-shrinking.md](cooperative-schedule-shrinking.md)).
 
 ## Cooperative Execution Protocol
 

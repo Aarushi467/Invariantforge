@@ -43,6 +43,9 @@ Opt-in External & Concurrency Layers (zero domain imports, not loaded by core):
   scheduler.py       -> Opt-in cooperative controlled interleaving scheduler
                         (YieldPoint, CooperativeAdapter, Schedule, run_schedule,
                         replay_schedule, explore_schedules)
+  shrinking.py       -> Opt-in generic cooperative schedule shrinking
+                        (FailureSignature, ShrinkResult, shrink_schedule,
+                        shrink_failure_result, failure identity predicates)
 
 E-Commerce Reference Domain:
   domains/ecommerce/

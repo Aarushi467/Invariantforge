@@ -249,6 +249,7 @@ print(json.dumps({{
         "invariantforge.metrics",
         "invariantforge.runner",
         "invariantforge.scheduler",
+        "invariantforge.shrinking",
     }
 
 

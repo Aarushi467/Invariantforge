@@ -57,6 +57,11 @@ from invariantforge.scheduler import (
     replay_schedule,
     run_cooperative_to_completion,
 )
+from invariantforge.shrinking import (
+    ShrinkResult,
+    match_invariant,
+    shrink_failure_result,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -72,13 +77,18 @@ class CounterOutcome(StrEnum):
 
 @dataclass
 class CounterState:
-    """Shared integer counter plus optional cooperative lock holder."""
+    """Shared integer counter plus committed-delta ledger and optional lock holder."""
 
     value: int = 0
+    committed_total: int = 0
     locked_by: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {"value": self.value, "locked_by": self.locked_by}
+        return {
+            "value": self.value,
+            "committed_total": self.committed_total,
+            "locked_by": self.locked_by,
+        }
 
 
 @dataclass(frozen=True)
@@ -112,7 +122,11 @@ class SequentialCounterSpec:
     """Pure sequential ``SystemAdapter`` used as Phase 10 linearizability oracle."""
 
     def snapshot(self, state: CounterState) -> CounterState:
-        return CounterState(value=state.value, locked_by=state.locked_by)
+        return CounterState(
+            value=state.value,
+            committed_total=state.committed_total,
+            locked_by=state.locked_by,
+        )
 
     def fingerprint(self, state: CounterState) -> StateFingerprint:
         return (state.value,)
@@ -127,6 +141,7 @@ class SequentialCounterSpec:
     ) -> OperationResult:
         if isinstance(operation, Increment):
             state.value += operation.delta
+            state.committed_total += operation.delta
             return OperationResult(
                 executed=True,
                 outcome=CounterOutcome.SUCCEEDED,
@@ -183,6 +198,7 @@ class UnsafeCooperativeCounterAdapter(SequentialCounterSpec):
             computed = observed + operation.delta
             yield YieldPoint("after_compute")
             state.value = computed
+            state.committed_total += operation.delta
             return OperationResult(
                 executed=True,
                 outcome=CounterOutcome.SUCCEEDED,
@@ -230,6 +246,7 @@ class SafeCooperativeCounterAdapter(SequentialCounterSpec):
                 computed = observed + operation.delta
                 yield YieldPoint("after_compute_locked")
                 state.value = computed
+                state.committed_total += operation.delta
             finally:
                 state.locked_by = None
             return OperationResult(
@@ -281,6 +298,20 @@ def make_expected_total_invariant(
     return check_expected_total
 
 
+def check_committed_matches_value(state: CounterState) -> InvariantViolation | None:
+    """Per-step invariant: counter ``value`` must match ``committed_total``."""
+    if state.value != state.committed_total:
+        return InvariantViolation(
+            invariant_name="counter_no_lost_update",
+            message=(
+                f"Lost update detected: counter value={state.value}, "
+                f"committed_total={state.committed_total}."
+            ),
+            details={"actual": state.value, "expected": state.committed_total},
+        )
+    return None
+
+
 @dataclass(frozen=True)
 class CooperativeCounterDemoResults:
     """Structured results returned by ``run_demo()`` for inspection and testing."""
@@ -289,6 +320,9 @@ class CooperativeCounterDemoResults:
     replayed_failure: ScheduleExecutionResult[CounterState, CounterOperation]
     invalid_replay: ScheduleExecutionResult[CounterState, CounterOperation]
     safe_exploration: ExplorationResult[CounterState, CounterOperation]
+    shrinking_exploration: ExplorationResult[CounterState, CounterOperation] | None = None
+    shrink_result: ShrinkResult[CounterState, CounterOperation] | None = None
+    minimized_replay: ScheduleExecutionResult[CounterState, CounterOperation] | None = None
 
 
 def default_workload() -> tuple[ScheduledOperation[CounterOperation], ...]:
@@ -296,6 +330,16 @@ def default_workload() -> tuple[ScheduledOperation[CounterOperation], ...]:
     return (
         ScheduledOperation("inc_a", Increment(delta=1, actor="inc_a"), worker_id=0),
         ScheduledOperation("inc_b", Increment(delta=2, actor="inc_b"), worker_id=1),
+    )
+
+
+def shrinking_workload() -> tuple[ScheduledOperation[CounterOperation], ...]:
+    """Four-operation workload with leading/trailing reads around two increments."""
+    return (
+        ScheduledOperation("audit_pre", ReadCounter(), worker_id=0),
+        ScheduledOperation("inc_a", Increment(delta=1, actor="inc_a"), worker_id=1),
+        ScheduledOperation("inc_b", Increment(delta=2, actor="inc_b"), worker_id=2),
+        ScheduledOperation("audit_post", ReadCounter(), worker_id=3),
     )
 
 
@@ -356,11 +400,48 @@ def run_demo() -> CooperativeCounterDemoResults:
         stop_on_first_failure=False,
     )
 
+    # Stage 5: Discover a longer failing schedule (with leading read) and shrink it.
+    shrink_ops = shrinking_workload()
+    shrinking_exploration = explore_schedules(
+        shrink_ops,
+        create_state=CounterState,
+        create_adapter=UnsafeCooperativeCounterAdapter,
+        invariants=(check_committed_matches_value,),
+        check_invariants_each_step=True,
+        max_schedules=64,
+        max_steps=20,
+        stop_on_first_failure=True,
+    )
+    if shrinking_exploration.first_failure is None:
+        raise RuntimeError("Expected 4-operation workload to expose a lost update.")
+
+    shrink_result = shrink_failure_result(
+        shrink_ops,
+        shrinking_exploration.first_failure,
+        create_state=CounterState,
+        create_adapter=UnsafeCooperativeCounterAdapter,
+        invariants=(check_committed_matches_value,),
+        check_invariants_each_step=True,
+        failure_predicate=match_invariant("counter_no_lost_update"),
+        max_candidates=64,
+    )
+    minimized_replay = replay_schedule(
+        shrink_ops,
+        shrink_result.reduced_schedule,
+        create_state=CounterState,
+        create_adapter=UnsafeCooperativeCounterAdapter,
+        invariants=(check_committed_matches_value,),
+        check_invariants_each_step=True,
+    )
+
     return CooperativeCounterDemoResults(
         unsafe_exploration=unsafe_exploration,
         replayed_failure=replayed_failure,
         invalid_replay=invalid_replay,
         safe_exploration=safe_exploration,
+        shrinking_exploration=shrinking_exploration,
+        shrink_result=shrink_result,
+        minimized_replay=minimized_replay,
     )
 
 
@@ -401,6 +482,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"(schedules_explored={results.safe_exploration.schedules_explored}, "
         f"complete={results.safe_exploration.complete})"
     )
+
+    if results.shrink_result is not None and results.minimized_replay is not None:
+        print("\n=== 5. Cooperative Schedule Shrinking & Minimized Replay ===")
+        print(results.shrink_result.format_summary())
+        print("")
+        print(results.minimized_replay.format_report())
+        same_inv = any(
+            v.invariant_name == "counter_no_lost_update"
+            for v in results.minimized_replay.violations
+        )
+        print(
+            f"Minimized replay status={results.minimized_replay.status.value}, "
+            f"reproduces_lost_update={same_inv}"
+        )
     return 0
 
 

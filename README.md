@@ -28,21 +28,28 @@ shrinks failing sequences into reproducible traces, and records passive
 exploration metrics so you can inspect what operations, outcomes, and lifecycle
 milestones were exercised.
 
-## Custom Domains
+## Custom Domains & Opt-In Concurrency Layers
 
 InvariantForge's generic core (`adapter`, `metrics`, `runner`, and `engine`)
 can test custom stateful domains without importing the built-in e-commerce
-reference domain.
+reference domain, and provides opt-in layers for external HTTP APIs,
+multi-threaded concurrency, linearizability checking, cooperative interleaving,
+and schedule shrinking:
 
-- **Quickstart guide**: [docs/custom-domain-quickstart.md](docs/custom-domain-quickstart.md)
-- **Runnable Digital Wallet example (in-memory)**: [examples/wallet_domain.py](examples/wallet_domain.py)
-- **HTTP API integration guide & runnable example**: [docs/http-api-integration.md](docs/http-api-integration.md), [examples/http_api_domain.py](examples/http_api_domain.py)
+- **Custom-domain quickstart & Digital Wallet example**: [docs/custom-domain-quickstart.md](docs/custom-domain-quickstart.md), [examples/wallet_domain.py](examples/wallet_domain.py)
+- **HTTP API adapter & fault-injection example**: [docs/http-api-integration.md](docs/http-api-integration.md), [examples/http_api_domain.py](examples/http_api_domain.py)
+- **Threaded concurrency testing**: [docs/concurrency-testing.md](docs/concurrency-testing.md), [examples/concurrency_race_domain.py](examples/concurrency_race_domain.py)
+- **History-based linearizability checking**: [docs/linearizability-checking.md](docs/linearizability-checking.md), [examples/linearizability_cas_domain.py](examples/linearizability_cas_domain.py)
+- **Cooperative controlled interleaving & schedule shrinking**: [docs/cooperative-scheduling.md](docs/cooperative-scheduling.md), [docs/cooperative-schedule-shrinking.md](docs/cooperative-schedule-shrinking.md), [examples/cooperative_counter_domain.py](examples/cooperative_counter_domain.py)
 
-Run the custom-domain examples from the repository root:
+Run the examples from the repository root:
 
 ```bash
 .venv/bin/python examples/wallet_domain.py
 .venv/bin/python examples/http_api_domain.py
+.venv/bin/python examples/concurrency_race_domain.py
+.venv/bin/python examples/linearizability_cas_domain.py
+.venv/bin/python examples/cooperative_counter_domain.py
 ```
 
 ## Architecture
@@ -367,9 +374,6 @@ if result.metrics is not None:
 
 ## Current Limitations
 
-- Built-in CLI scenarios run against in-memory Python models (a local loopback HTTP API reference integration is provided in `examples/http_api_domain.py`; authentication, external databases, and live fault proxies are not built in).
-- Operations run sequentially; concurrent or interleaved execution is not yet implemented.
-- Faults (timeouts and payment failures) are simulated via explicit operation flags rather than live network fault injection.
-- The built-in CLI (`scenarios`, `run`, `replay`) and JSON artifact deserializer currently target the reference e-commerce scenarios; custom domains run programmatically via `InvariantEngine` and `invariantforge.runner.run_stateful_test()`.
-
-<!-- Contribution activity: InvariantForge cooperative scheduler -->
+- Built-in CLI scenarios run against in-memory Python models (a reusable stdlib HTTP adapter and loopback integration are provided in `src/invariantforge/http_adapter.py` and `examples/http_api_domain.py`; authentication frameworks, external databases, and live network fault proxies are not built in).
+- Multi-threaded concurrency testing (`invariantforge.concurrency`) synchronizes worker start via `threading.Barrier` but relies on OS/Python scheduling; deterministic interleaving and schedule shrinking (`invariantforge.scheduler`, `invariantforge.shrinking`) apply only to explicitly instrumented cooperative yield points.
+- The built-in CLI (`scenarios`, `run`, `replay`) and JSON artifact deserializer currently target the reference e-commerce scenarios; custom domains and opt-in concurrency/linearizability/scheduling layers run programmatically.
