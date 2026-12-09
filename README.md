@@ -371,3 +371,5 @@ if result.metrics is not None:
 - Operations run sequentially; concurrent or interleaved execution is not yet implemented.
 - Faults (timeouts and payment failures) are simulated via explicit operation flags rather than live network fault injection.
 - The built-in CLI (`scenarios`, `run`, `replay`) and JSON artifact deserializer currently target the reference e-commerce scenarios; custom domains run programmatically via `InvariantEngine` and `invariantforge.runner.run_stateful_test()`.
+
+<!-- Contribution activity: InvariantForge cooperative scheduler -->
